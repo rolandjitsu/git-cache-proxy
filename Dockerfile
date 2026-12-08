@@ -12,11 +12,14 @@ COPY . .
 RUN cargo build --release --locked --bin git-cache-proxy
 
 FROM alpine:3.24
+# Upgrade pre-installed base packages (busybox, openssl) so rebuilds pick up
+# Alpine security fixes between base-image point releases.
 # The cache root is created owned by the runtime user so the image works as
 # non-root on runtimes with no fsGroup equivalent (Docker, ECS).
 # tini is PID 1: git leaves orphans (detached auto maintenance, descendants of a
 # killed process group) that only PID 1 can reap, and the proxy does not.
-RUN apk add --no-cache git ca-certificates tini \
+RUN apk upgrade --no-cache \
+ && apk add --no-cache git ca-certificates tini \
  && rm -rf /var/cache/apk/* \
  && addgroup -S -g 10001 gitcache \
  && adduser -S -D -u 10001 -G gitcache gitcache \
