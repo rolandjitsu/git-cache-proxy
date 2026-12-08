@@ -3,6 +3,12 @@
 All notable changes are documented here. This file is managed by
 [knope](https://knope.tech/) from the Conventional Commits on `main`; do not edit it by
 hand.
+## 0.3.1 (2026-12-08)
+
+### Fixes
+
+- upgrade alpine packages in runtime stage
+
 ## 0.3.0 (2026-11-26)
 
 ### Breaking Changes
