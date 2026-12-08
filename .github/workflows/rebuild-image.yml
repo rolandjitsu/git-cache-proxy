@@ -1,0 +1,185 @@
+name: Rebuild image
+
+# Periodically scan the latest published image for fixable Alpine OS
+# vulnerabilities and rebuild the latest release tag when any are found. Keeps
+# base-image security fixes flowing without waiting for a code release or
+# publishing empty crate versions.
+
+on:
+  schedule:
+    # Weekly on Monday at 06:00 UTC.
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild even if Trivy finds no fixable OS vulnerabilities'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Share the release concurrency group so a scheduled rebuild cannot race an
+# in-flight release pushing to GHCR.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  check:
+    name: Check for base image updates
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      rebuild: ${{ steps.scan.outputs.rebuild }}
+      tag: ${{ steps.latest.outputs.tag }}
+      version: ${{ steps.latest.outputs.version }}
+    steps:
+      - name: Resolve latest release
+        id: latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="$(gh release view --json tagName --jq .tagName)"
+          version="${tag#v}"
+          if [ -z "$version" ]; then
+            echo "::error::Could not determine latest release tag."
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "::notice::Latest release is ${tag}."
+      - if: ${{ inputs.force != true }}
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: ${{ inputs.force != true }}
+        uses: aquasecurity/setup-trivy@v0.3.1
+      # Exit code 2 distinguishes fixable OS CVEs from Trivy runtime errors (1),
+      # so a scanner or network failure fails the job instead of triggering a
+      # spurious rebuild.
+      - name: Scan latest image
+        id: scan
+        run: |
+          if [ "${{ inputs.force }}" = "true" ]; then
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Forced rebuild requested for ${{ steps.latest.outputs.tag }}."
+            exit 0
+          fi
+          set +e
+          trivy image \
+            --pkg-types os \
+            --scanners vuln \
+            --ignore-unfixed \
+            --exit-code 2 \
+            "${{ env.IMAGE }}:${{ steps.latest.outputs.version }}"
+          code=$?
+          set -e
+          if [ "$code" -eq 2 ]; then
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Fixable OS vulnerabilities found in ${{ env.IMAGE }}:${{ steps.latest.outputs.version }}; rebuilding."
+          elif [ "$code" -eq 0 ]; then
+            echo "rebuild=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No fixable OS vulnerabilities in ${{ env.IMAGE }}:${{ steps.latest.outputs.version }}; skipping rebuild."
+          else
+            exit "$code"
+          fi
+
+  publish:
+    name: Build image (${{ matrix.platform }})
+    needs: check
+    if: needs.check.outputs.rebuild == 'true'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Sanitize the platform for artifact naming
+        run: |
+          platform="${{ matrix.platform }}"
+          echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check.outputs.tag }}
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          pull: true
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          # Keep the Rust build stage cached while always refreshing Alpine packages.
+          no-cache-filters: runtime
+          cache-from: type=gha,scope=${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
+      - name: Export the digest
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "${{ runner.temp }}/digests/${digest#sha256:}"
+      - name: Upload the digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-manifest:
+    name: Publish multi-arch manifest
+    needs: [check, publish]
+    if: needs.check.outputs.rebuild == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download the digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create the manifest list and push
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          sources=()
+          for digest in *; do
+            sources+=("${{ env.IMAGE }}@sha256:${digest}")
+          done
+          docker buildx imagetools create \
+            -t "${{ env.IMAGE }}:${{ needs.check.outputs.version }}" \
+            -t "${{ env.IMAGE }}:latest" \
+            "${sources[@]}"
+      - name: Inspect the published manifest
+        run: docker buildx imagetools inspect ${{ env.IMAGE }}:${{ needs.check.outputs.version }}
