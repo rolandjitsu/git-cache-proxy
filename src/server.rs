@@ -489,8 +489,22 @@ async fn info_refs(
     // where the clone/fetch/TTL decision is made, so it is the per-operation
     // local-vs-upstream signal (upload-pack runs with `want_fetch=false` and is
     // almost always `Cached`, which would skew the ratio).
-    match st.cache.ensure_fresh(&repo, true, &[], cred).await {
-        Ok(outcome) => st.metrics.record_cache_outcome(outcome),
+    let lease = match st
+        .cache
+        .ensure_fresh_leased(
+            &repo,
+            true,
+            git_protocol == Some("version=2"),
+            true,
+            &[],
+            cred,
+        )
+        .await
+    {
+        Ok((outcome, lease)) => {
+            st.metrics.record_cache_outcome(outcome);
+            lease
+        }
         Err(e) => {
             // In `client` mode the credential is the client's own, so an upstream
             // rejection is the client's 401, not a 502; drop the stale verdict so
@@ -509,9 +523,13 @@ async fn info_refs(
             }
             return err(StatusCode::BAD_GATEWAY, "upstream fetch failed");
         }
-    }
+    };
 
-    match st.cache.advertise_refs(&repo, git_protocol).await {
+    match st
+        .cache
+        .advertise_refs_leased(&repo, git_protocol, lease)
+        .await
+    {
         Ok(body) => {
             st.metrics
                 .record_request(RequestKind::InfoRefs, Status::Ok, name);
@@ -550,26 +568,44 @@ async fn upload_pack(
         }
     };
 
-    // The preceding info/refs already refreshed; here just ensure the mirror is
+    // Regardless of whether info/refs refreshed, ensure the mirror is
     // present (a client could POST against a not-yet-cloned repo) and that any
     // want-by-SHA the body asks for is fetched and pinned before serving.
-    if let Err(e) = st.cache.ensure_fresh(&repo, false, &body, cred).await {
-        if st.upstream_credential == UpstreamCredential::Client && is_auth_failure(&e) {
-            st.auth.invalidate(headers, name);
+    let lease = match st
+        .cache
+        .ensure_fresh_leased(
+            &repo,
+            false,
+            git_protocol == Some("version=2"),
+            crate::git::is_ls_refs_command(&body),
+            &body,
+            cred,
+        )
+        .await
+    {
+        Ok((_, lease)) => lease,
+        Err(e) => {
+            if st.upstream_credential == UpstreamCredential::Client && is_auth_failure(&e) {
+                st.auth.invalidate(headers, name);
+                st.metrics
+                    .record_request(RequestKind::UploadPack, Status::Unauthorized, "-");
+                return unauthorized(&st.auth, "upstream rejected the credential");
+            }
             st.metrics
-                .record_request(RequestKind::UploadPack, Status::Unauthorized, "-");
-            return unauthorized(&st.auth, "upstream rejected the credential");
+                .record_request(RequestKind::UploadPack, Status::UpstreamError, "-");
+            if !upstream_failure_logged(&e) {
+                let (repo, error) = (name, format!("{e:#}"));
+                tracing::warn!(repo, error, "ensure mirror exists failed");
+            }
+            return err(StatusCode::BAD_GATEWAY, "upstream unavailable");
         }
-        st.metrics
-            .record_request(RequestKind::UploadPack, Status::UpstreamError, "-");
-        if !upstream_failure_logged(&e) {
-            let (repo, error) = (name, format!("{e:#}"));
-            tracing::warn!(repo, error, "ensure mirror exists failed");
-        }
-        return err(StatusCode::BAD_GATEWAY, "upstream unavailable");
-    }
+    };
 
-    match st.cache.upload_pack_rpc(&repo, git_protocol, body).await {
+    match st
+        .cache
+        .upload_pack_rpc_leased(&repo, git_protocol, body, lease)
+        .await
+    {
         Ok(stream) => {
             st.metrics
                 .record_request(RequestKind::UploadPack, Status::Ok, name);

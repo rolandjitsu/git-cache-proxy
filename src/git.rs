@@ -23,7 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
@@ -101,6 +101,8 @@ pub struct GitConfig {
     pub pack_window_memory: Option<String>,
     /// Background refresh of recently used mirrors (`None` = disabled).
     pub refresh: Option<RefreshConfig>,
+    /// Serve warm ref discovery and local wants without waiting for refresh.
+    pub on_demand_fetch: bool,
 }
 
 /// Settings for [`GitCache::start_refresh`]. Callers validate them with
@@ -128,6 +130,13 @@ struct RepoSlot {
     /// refresh holding the lock can yield instead of fetching data that is
     /// about to be deleted.
     evict_requests: watch::Sender<u64>,
+    // Eviction takes this lock after fetch_lock; serving needs only a read lease.
+    readers: Arc<tokio::sync::RwLock<()>>,
+}
+
+/// Keeps the mirror directory in place while a request uses it.
+pub(crate) struct MirrorLease {
+    _guard: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
 #[derive(Default)]
@@ -202,14 +211,14 @@ impl GitCache {
         Ok(self)
     }
 
-    /// Reject new upstream work and cancel active operations before HTTP drain.
-    /// Local upload-pack processes continue to drain.
+    /// Cancel preparation and advertisements before HTTP drain.
+    /// Active POST upload-pack processes continue to drain.
     pub fn shutdown(&self) {
         self.shutdown.cancel();
         self.owners.close();
     }
 
-    /// Wait for request upstream owners to reap children and release repository locks.
+    /// Wait for request preparation and advertisement owners to reap children and release repository locks.
     /// Also await the handle returned by start_refresh to finish refresh cleanup.
     pub async fn wait_for_shutdown(&self) {
         self.owners.wait().await;
@@ -225,6 +234,7 @@ impl GitCache {
                     fetch_lock: Mutex::new(None),
                     refresh: Mutex::new(RefreshState::default()),
                     evict_requests: watch::channel(0).0,
+                    readers: Arc::new(tokio::sync::RwLock::new(())),
                 })
             })
             .clone()
@@ -434,28 +444,65 @@ impl GitCache {
     /// that populates the mirror. The rename is atomic and fast; the (possibly slow)
     /// removal runs after the lock is released. `ensure_fresh` keys off
     /// `HEAD.exists()`, so the next request for an evicted repo transparently
-    /// re-clones. An `upload-pack` already streaming from the old directory keeps
-    /// its open file descriptors and drains cleanly (POSIX unlink semantics).
+    /// re-clones. Active readers finish before the rename.
     pub async fn evict(&self, name: &str, cache_dir: &Path) -> Result<()> {
         let slot = self.slot(name).await;
         slot.evict_requests.send_modify(|n| *n = n.wrapping_add(1));
         let guard = slot.fetch_lock.lock().await;
-        if !cache_dir.join("HEAD").exists() {
-            return Ok(()); // already gone (raced a prior eviction or manual removal)
+        let readers_guard = slot.readers.write().await;
+        let trash = Self::rename_for_eviction(name, cache_dir).await?;
+        drop(readers_guard);
+        drop(guard);
+        if let Some(trash) = trash {
+            match tokio::fs::remove_dir_all(trash).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("remove evicted mirror"),
+            }
         }
+        Ok(())
+    }
+
+    pub(crate) async fn try_evict(&self, name: &str, cache_dir: &Path) -> Result<bool> {
+        let slot = self.slot(name).await;
+        let Ok(guard) = slot.fetch_lock.try_lock() else {
+            slot.evict_requests.send_modify(|n| *n = n.wrapping_add(1));
+            return Ok(false);
+        };
+        let Ok(readers_guard) = slot.readers.try_write() else {
+            return Ok(false);
+        };
+        let trash = Self::rename_for_eviction(name, cache_dir).await?;
+        drop(readers_guard);
+        drop(guard);
+        let Some(trash) = trash else {
+            return Ok(true);
+        };
+        match tokio::fs::remove_dir_all(trash).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("remove evicted mirror"),
+        }
+        Ok(true)
+    }
+
+    async fn rename_for_eviction(name: &str, cache_dir: &Path) -> Result<Option<PathBuf>> {
         // Rename to a reserved sibling (rejected as a client path by `repo::resolve`)
         // and remove any leftover from a crashed prior eviction first. Appending the
         // suffix to the full path mirrors `clone_mirror`'s staging discipline.
         let mut trash = cache_dir.as_os_str().to_owned();
         trash.push(crate::repo::EVICTING_SUFFIX);
-        let trash = std::path::PathBuf::from(trash);
-        let _ = tokio::fs::remove_dir_all(&trash).await;
+        let trash = PathBuf::from(trash);
+        if !cache_dir.join("HEAD").exists() {
+            return Ok(trash.exists().then_some(trash));
+        }
+        clean_staging(&trash)
+            .await
+            .with_context(|| format!("rename mirror for eviction: {name}"))?;
         tokio::fs::rename(cache_dir, &trash)
             .await
             .with_context(|| format!("rename mirror for eviction: {name}"))?;
-        drop(guard); // the mirror is gone from its path; free the slot before the slow delete
-        let _ = tokio::fs::remove_dir_all(&trash).await;
-        Ok(())
+        Ok(Some(trash))
     }
 
     /// Ensure the mirror exists and (when `want_fetch`) is fresh, then satisfy any
@@ -464,7 +511,11 @@ impl GitCache {
     /// fresh. `body` is the client's upload-pack request (empty for `info/refs`),
     /// scanned for want-by-SHA misses - see `ensure_wanted_oids`.
     /// Refresh use is recorded after successful preparation, including TTL hits,
-    /// independently of later HTTP response or pack-stream success.
+    /// independently of later HTTP response or pack-stream success. This wrapper
+    /// has no caller context, so it always passes `object_free: false` to
+    /// `ensure_fresh_leased` - a caller that needs the GET-equivalent cache-hit
+    /// fast path (i.e. is actually serving `info/refs`) must call
+    /// `ensure_fresh_leased` directly with explicit request context. See #96.
     pub async fn ensure_fresh(
         &self,
         repo: &RepoRef,
@@ -472,18 +523,45 @@ impl GitCache {
         body: &[u8],
         cred: Option<&str>,
     ) -> Result<CacheOutcome> {
+        let (outcome, _lease) = self
+            .ensure_fresh_leased(repo, want_fetch, false, false, body, cred)
+            .await?;
+        Ok(outcome)
+    }
+
+    /// Prepare the mirror and return a lease that must follow the request into
+    /// the serving Git process. For opt-in v2, GET and ls-refs can skip the
+    /// fetch lock even without a want. Pass `want_fetch` for GET only.
+    pub(crate) async fn ensure_fresh_leased(
+        &self,
+        repo: &RepoRef,
+        want_fetch: bool,
+        v2: bool,
+        object_free: bool,
+        body: &[u8],
+        cred: Option<&str>,
+    ) -> Result<(CacheOutcome, MirrorLease)> {
         let track_use = self.cfg.refresh.is_some();
         let mut owner = self.clone();
         owner.shutdown = self.shutdown.child_token();
         let _cancel_on_drop = owner.shutdown.clone().drop_guard();
         let owner_repo = repo.clone();
         let wants = parse_wants(body);
+        let fast_path = v2 && self.cfg.on_demand_fetch;
+        let want_fetch = want_fetch && !fast_path;
         let cred = cred.map(str::to_owned);
-        let outcome = self
+        let result = self
             .owners
             .spawn(async move {
                 owner
-                    .ensure_fresh_owned(&owner_repo, want_fetch, &wants, cred.as_deref())
+                    .ensure_fresh_owned(
+                        &owner_repo,
+                        want_fetch,
+                        &wants,
+                        fast_path,
+                        object_free,
+                        cred.as_deref(),
+                    )
                     .await
             })
             .await
@@ -491,7 +569,7 @@ impl GitCache {
         if track_use {
             self.record_client_use(repo, Instant::now()).await;
         }
-        Ok(outcome)
+        Ok(result)
     }
 
     async fn ensure_fresh_owned(
@@ -499,14 +577,37 @@ impl GitCache {
         repo: &RepoRef,
         want_fetch: bool,
         wants: &HashSet<String>,
+        fast_path: bool,
+        object_free: bool,
         cred: Option<&str>,
-    ) -> Result<CacheOutcome> {
+    ) -> Result<(CacheOutcome, MirrorLease)> {
         let slot = self.slot(&repo.name).await;
         // Mark the repo used on every request - a served cache hit counts as much as
         // a fetch - so the eviction index keeps a truthful last-access ordering.
         if let Some(idx) = &self.index {
             idx.touch(&repo.name);
         }
+
+        // Hold the lease from the first existence check until serving finishes.
+        // Drop it before taking fetch_lock: eviction takes the locks in that order.
+        if fast_path && (object_free || !wants.is_empty()) {
+            let lease = self.read_lease(&slot).await?;
+            if repo.cache_dir.join("HEAD").exists()
+                && if wants.is_empty() {
+                    object_free
+                } else {
+                    match self.missing_oids(repo, wants).await {
+                        Ok(missing) => missing.is_empty(),
+                        Err(error) if error.is::<UpstreamStopped>() => return Err(error),
+                        Err(_) => false,
+                    }
+                }
+            {
+                return Ok((CacheOutcome::Cached, lease));
+            }
+            drop(lease);
+        }
+
         let mut last = tokio::select! {
             biased;
             _ = self.shutdown.cancelled() => return Err(UpstreamStopped::Cancelled.into()),
@@ -545,15 +646,49 @@ impl GitCache {
                 tracing::warn!(repo, error, "ensure wanted oids failed");
             }
         }
-        Ok(outcome)
+        // Acquired last, while `last` (fetch_lock) is still held: no gap
+        // between dropping fetch_lock and the caller's serve step. See #96.
+        let lease = self.read_lease(&slot).await?;
+        Ok((outcome, lease))
+    }
+
+    async fn read_lease(&self, slot: &RepoSlot) -> Result<MirrorLease> {
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => Err(UpstreamStopped::Cancelled.into()),
+            guard = slot.readers.clone().read_owned() => Ok(MirrorLease { _guard: guard }),
+        }
     }
 
     /// `git upload-pack --advertise-refs`, wrapped with the smart-HTTP service
     /// header - i.e. the `GET .../info/refs?service=git-upload-pack` body.
+    /// Acquires its own [`MirrorLease`] - fine for a standalone call, but
+    /// production serving should use `advertise_refs_leased` with the lease
+    /// from `ensure_fresh_leased` so there is no gap between the two. See #96.
     pub async fn advertise_refs(
         &self,
         repo: &RepoRef,
         git_protocol: Option<&str>,
+    ) -> Result<Bytes> {
+        let lease = MirrorLease {
+            _guard: self
+                .slot(&repo.name)
+                .await
+                .readers
+                .clone()
+                .read_owned()
+                .await,
+        };
+        self.advertise_refs_leased(repo, git_protocol, lease).await
+    }
+
+    /// Like `advertise_refs`, but reuses an already-held lease instead of
+    /// acquiring its own - see `MirrorLease`.
+    pub(crate) async fn advertise_refs_leased(
+        &self,
+        repo: &RepoRef,
+        git_protocol: Option<&str>,
+        lease: MirrorLease,
     ) -> Result<Bytes> {
         let mut cmd = self.local_cmd(git_protocol);
         cmd.arg("upload-pack")
@@ -561,12 +696,16 @@ impl GitCache {
             .arg("--advertise-refs")
             .arg(&repo.cache_dir);
         let started = Instant::now();
-        // tokio's `output()` inherits stdin, unlike std's.
-        let out = cmd
-            .stdin(Stdio::null())
-            .output()
+        let cancel = self.shutdown.child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let out = self
+            .owners
+            .spawn(async move {
+                let _lease = lease;
+                local_output(cmd, None, &cancel).await
+            })
             .await
-            .context("spawn git upload-pack --advertise-refs")?;
+            .context("join advertise-refs owner")??;
         if !out.status.success() {
             bail!(
                 "advertise-refs failed for {}: {}",
@@ -589,16 +728,46 @@ impl GitCache {
     /// `POST .../git-upload-pack` response (the packfile). The request `body`
     /// (the client's want/have negotiation) is buffered; the response
     /// can be gigabytes, so it is streamed straight from the child's stdout.
+    /// Acquires its own [`MirrorLease`] - fine for a standalone call, but
+    /// production serving should use `upload_pack_rpc_leased` with the lease
+    /// from `ensure_fresh_leased` so there is no gap between the two. See #96.
     pub async fn upload_pack_rpc(
         &self,
         repo: &RepoRef,
         git_protocol: Option<&str>,
         body: Bytes,
     ) -> Result<ReaderStream<TimedReader<ChildStdout>>> {
+        let lease = MirrorLease {
+            _guard: self
+                .slot(&repo.name)
+                .await
+                .readers
+                .clone()
+                .read_owned()
+                .await,
+        };
+        self.upload_pack_rpc_leased(repo, git_protocol, body, lease)
+            .await
+    }
+
+    /// Like `upload_pack_rpc`, but reuses an already-held lease (kept alive in
+    /// the spawned task through pack-stream EOF/reap) instead of acquiring its
+    /// own - see `MirrorLease`.
+    pub(crate) async fn upload_pack_rpc_leased(
+        &self,
+        repo: &RepoRef,
+        git_protocol: Option<&str>,
+        body: Bytes,
+        lease: MirrorLease,
+    ) -> Result<ReaderStream<TimedReader<ChildStdout>>> {
         let permit = match &self.upload_packs {
             Some(s) => Some(s.clone().acquire_owned().await.context("upload-pack cap")?),
             None => None,
         };
+        // Held for the whole RPC (spawn through pack-stream EOF/reap) so `evict`
+        // cannot rename the mirror away under a client mid-stream; see
+        // `RepoSlot::readers`.
+        let readers_guard = lease;
         // Serve duration spans the whole RPC: spawn, negotiation write, and the
         // streamed packfile, recorded when the stream reaches EOF (see `TimedReader`).
         let started = Instant::now();
@@ -634,6 +803,7 @@ impl GitCache {
         let (completion_tx, completion_rx) = oneshot::channel();
         tokio::spawn(async move {
             let _permit = permit;
+            let _readers_guard = readers_guard;
             let result = run_upload_pack(
                 child,
                 writer,
@@ -832,6 +1002,9 @@ impl GitCache {
         )
         .await
         {
+            // Cancellation can race Git's ref commit before we observe its exit.
+            self.finish_pin_write(repo).await;
+            self.mark_changed(repo);
             self.upstream_failed(
                 UpstreamOp::WantFetch,
                 "request",
@@ -850,12 +1023,37 @@ impl GitCache {
             started.elapsed().as_secs_f64(),
         );
         self.mark_changed(repo);
+        self.finish_pin_write(repo).await;
         self.record_fetch_success(repo, cred).await;
-        // Best-effort: a failed prune is not worth failing the request over.
-        if let Err(e) = self.prune_wants(repo).await {
-            tracing::warn!(repo = %repo.name, error = %e, "pruning want-by-sha pins failed");
-        }
         Ok(())
+    }
+
+    async fn finish_pin_write(&self, repo: &RepoRef) {
+        if self.cfg.max_wants == 0 {
+            return;
+        }
+        // Git may have committed refs. Request cancellation must not skip their cap.
+        // The preparation owner still holds the repository fetch lock.
+        let mut cleanup = self.clone();
+        for attempt in 1..=2 {
+            cleanup.shutdown = CancellationToken::new();
+            let prune = cleanup.prune_wants(repo);
+            tokio::pin!(prune);
+            let result = tokio::select! {
+                result = &mut prune => result,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                    cleanup.shutdown.cancel();
+                    let _ = prune.await;
+                    Err(UpstreamStopped::TimedOut.into())
+                }
+            };
+            match result {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(repo = %repo.name, attempt, %error, "pruning want-by-sha pins failed")
+                }
+            }
+        }
     }
 
     /// Count and log an upstream operation's final failure. This is the one place
@@ -907,16 +1105,13 @@ impl GitCache {
         if self.cfg.max_wants == 0 {
             return Ok(());
         }
-        let out = Command::new(&self.cfg.git_binary)
-            .current_dir(&repo.cache_dir)
+        let mut cmd = Command::new(&self.cfg.git_binary);
+        cmd.current_dir(&repo.cache_dir)
             .arg("for-each-ref")
             .arg("--sort=-creatordate")
             .arg("--format=%(refname)")
-            .arg(format!("{PROXY_WANTS_NS}/"))
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .context("spawn git for-each-ref (proxy-wants)")?;
+            .arg(format!("{PROXY_WANTS_NS}/"));
+        let out = local_output(cmd, None, &self.shutdown).await?;
         if !out.status.success() {
             bail!("git for-each-ref failed for {}", repo.name);
         }
@@ -932,25 +1127,14 @@ impl GitCache {
             deletions.push_str(r);
             deletions.push('\n');
         }
-        let mut child = Command::new(&self.cfg.git_binary)
-            .current_dir(&repo.cache_dir)
+        let mut cmd = Command::new(&self.cfg.git_binary);
+        cmd.current_dir(&repo.cache_dir)
             .arg("update-ref")
-            .arg("--stdin")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("spawn git update-ref --stdin")?;
-        let mut stdin = child.stdin.take().context("update-ref: no stdin")?;
-        let written = stdin.write_all(deletions.as_bytes()).await;
-        drop(stdin); // EOF so update-ref commits the transaction
-        let status = child.wait().await.context("git update-ref --stdin")?;
-        // Report the exit status first: a child that fails early closes its
-        // stdin, so the write error is only a symptom of that failure.
-        if !status.success() {
+            .arg("--stdin");
+        let out = local_output(cmd, Some(deletions.as_bytes()), &self.shutdown).await?;
+        if !out.status.success() {
             bail!("git update-ref --stdin failed for {}", repo.name);
         }
-        written.context("write update-ref deletions")?;
         tracing::info!(
             repo = %repo.name,
             pruned = refs.len() - self.cfg.max_wants,
@@ -963,38 +1147,16 @@ impl GitCache {
     /// `git cat-file --batch-check` (prints `<oid> missing` for an absent object).
     /// A present object is serveable: it entered the mirror via a real ref or a pin.
     async fn missing_oids(&self, repo: &RepoRef, oids: &HashSet<String>) -> Result<Vec<String>> {
-        let mut child = Command::new(&self.cfg.git_binary)
-            .current_dir(&repo.cache_dir)
+        let mut cmd = Command::new(&self.cfg.git_binary);
+        cmd.current_dir(&repo.cache_dir)
             .arg("cat-file")
-            .arg("--batch-check")
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("spawn git cat-file --batch-check")?;
-        let mut stdin = child.stdin.take().context("cat-file: no stdin")?;
+            .arg("--batch-check");
         let mut query = String::with_capacity(oids.len() * 41);
         for oid in oids {
             query.push_str(oid);
             query.push('\n');
         }
-        let (_, out) = tokio::try_join!(
-            async {
-                stdin
-                    .write_all(query.as_bytes())
-                    .await
-                    .context("write cat-file query")?;
-                drop(stdin); // EOF so cat-file finishes and exits
-                Ok::<(), anyhow::Error>(())
-            },
-            async {
-                child
-                    .wait_with_output()
-                    .await
-                    .context("git cat-file --batch-check")
-            }
-        )?;
+        let out = local_output(cmd, Some(query.as_bytes()), &self.shutdown).await?;
         if !out.status.success() {
             bail!("git cat-file --batch-check failed for {}", repo.name);
         }
@@ -1049,6 +1211,7 @@ impl GitCache {
         if let Some(m) = &self.cfg.pack_window_memory {
             c.arg("-c").arg(format!("pack.windowMemory={m}"));
         }
+        c.env_remove("GIT_PROTOCOL");
         if let Some(p) = git_protocol {
             c.env("GIT_PROTOCOL", p);
         }
@@ -1171,6 +1334,76 @@ async fn run_upstream(
         .into());
     }
     unreachable!("final attempt returns an error or succeeds")
+}
+
+async fn local_output(
+    mut cmd: Command,
+    input: Option<&[u8]>,
+    cancel: &CancellationToken,
+) -> Result<std::process::Output> {
+    if cancel.is_cancelled() {
+        return Err(UpstreamStopped::Cancelled.into());
+    }
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().context("spawn local git")?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    collect_local_output(&mut child, input, cancel, stdout, stderr).await
+}
+
+async fn collect_local_output(
+    child: &mut Child,
+    input: Option<&[u8]>,
+    cancel: &CancellationToken,
+    mut stdout: impl AsyncRead + Unpin,
+    mut stderr: impl AsyncRead + Unpin,
+) -> Result<std::process::Output> {
+    let mut stdin = child.stdin.take();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let io = async {
+        let (written, _, _) = tokio::try_join!(
+            async {
+                let written = match (stdin.take(), input) {
+                    (Some(mut stdin), Some(input)) => stdin.write_all(input).await,
+                    _ => Ok(()),
+                };
+                Ok(written)
+            },
+            stdout.read_to_end(&mut out),
+            stderr.read_to_end(&mut err)
+        )?;
+        let status = child.wait().await.context("wait for local git")?;
+        if status.success() {
+            written.context("write local git input")?;
+        }
+        Ok(status)
+    };
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(UpstreamStopped::Cancelled.into()),
+        status = io => status,
+    };
+    match result {
+        Ok(status) => Ok(std::process::Output {
+            status,
+            stdout: out,
+            stderr: err,
+        }),
+        Err(error) => {
+            stop_upstream(child).await;
+            Err(error)
+        }
+    }
 }
 
 async fn stop_upstream(child: &mut Child) {
@@ -1549,6 +1782,31 @@ fn parse_wants(body: &[u8]) -> HashSet<String> {
     oids
 }
 
+/// Whether a `POST .../git-upload-pack` body is a protocol v2 `command=ls-refs`
+/// request: the first pkt-line is exactly `command=ls-refs`. v2's `fetch` and any
+/// other command, and v0/v1 (no `command=` line at all - just `want`/`have`
+/// lines), all return `false`. An empty or malformed body also returns `false`,
+/// same as any other unrecognized command. This exists so a cache-hit fast path
+/// can trust "no objects are needed" for the right reason - ls-refs lists refs
+/// and never wants objects - rather than inferring it from the request merely
+/// having no `want` lines, which a fetch request could also have (e.g. a
+/// `haves`-only negotiation) without meaning the same thing. See #96.
+pub(crate) fn is_ls_refs_command(body: &[u8]) -> bool {
+    if body.len() < 4 {
+        return false;
+    }
+    let Some(len) = std::str::from_utf8(&body[0..4])
+        .ok()
+        .and_then(|h| usize::from_str_radix(h, 16).ok())
+    else {
+        return false;
+    };
+    if len < 4 || len > body.len() {
+        return false;
+    }
+    matches!(&body[4..len], b"command=ls-refs" | b"command=ls-refs\n")
+}
+
 async fn refresh_loop<F, Fut>(interval: Duration, shutdown: CancellationToken, round: F)
 where
     F: Fn(Instant) -> Fut,
@@ -1730,8 +1988,12 @@ mod tests {
             let guard = slot.fetch_lock.lock().await;
             let worker = cache.clone();
             let mirror = repo.clone();
+            // want_fetch=true: a cache-hit (want_fetch=false) request now takes
+            // the fast path and never waits on `fetch_lock`, so this needs a
+            // request that actually requires the lock to test cancellation
+            // while blocked on it.
             let request =
-                tokio::spawn(async move { worker.ensure_fresh(&mirror, false, b"", None).await });
+                tokio::spawn(async move { worker.ensure_fresh(&mirror, true, b"", None).await });
             tokio::time::sleep(Duration::from_millis(1)).await;
             request.abort();
             assert!(request.await.unwrap_err().is_cancelled());
@@ -2050,6 +2312,389 @@ mod tests {
                 .contains(r#"upstream_ops_total{op="fetch",repo="-",result="error"}"#),
             "an eviction must not count as an upstream error"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_hit_ensure_fresh_skips_fetch_lock_held_by_a_concurrent_refresh() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut cache, repo) =
+            refresh_fixture(root.path(), "printf x > started\nexec sleep 30\n").await;
+        cache.cfg.on_demand_fetch = true;
+        let worker = cache.clone();
+        let mirror = repo.clone();
+        let job = tokio::spawn(async move {
+            worker
+                .refresh_repo_with(
+                    &mirror,
+                    Duration::from_secs(10),
+                    Duration::from_secs(100),
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .await;
+        });
+        wait_for_marker(&repo.cache_dir.join("started"))
+            .await
+            .unwrap();
+        assert!(cache.slot(&repo.name).await.fetch_lock.try_lock().is_err());
+
+        // A cache-hit GET (want_fetch=false, no wants, mirror already present)
+        // must not wait behind the refresh holding fetch_lock. `is_get: true`
+        // matches what `info_refs` actually passes; it is never inferred from
+        // the empty body. See #96.
+        let (outcome, _lease) = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.ensure_fresh_leased(&repo, false, true, true, b"", None),
+        )
+        .await
+        .expect("cache-hit ensure_fresh must not wait on fetch_lock")
+        .unwrap();
+        assert!(matches!(outcome, CacheOutcome::Cached));
+
+        cache.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), job)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn on_demand_fetch_off_by_default_cache_hit_still_waits_for_fetch_lock() {
+        // Same setup as the previous test, but without opting into
+        // `on_demand_fetch`: the fast path must stay off by default for GET
+        // and POST alike, so default behavior (including for every POST,
+        // which was already `want_fetch=false` before #96) is unchanged. See
+        // the "Config::on_demand_fetch" gate in `ensure_fresh_owned`.
+        let root = tempfile::tempdir().unwrap();
+        let (cache, repo) =
+            refresh_fixture(root.path(), "printf x > started\nexec sleep 30\n").await;
+        assert!(!cache.cfg.on_demand_fetch);
+        let worker = cache.clone();
+        let mirror = repo.clone();
+        let job = tokio::spawn(async move {
+            worker
+                .refresh_repo_with(
+                    &mirror,
+                    Duration::from_secs(10),
+                    Duration::from_secs(100),
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .await;
+        });
+        wait_for_marker(&repo.cache_dir.join("started"))
+            .await
+            .unwrap();
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(200),
+            cache.ensure_fresh(&repo, false, b"", None),
+        )
+        .await;
+        assert!(
+            outcome.is_err(),
+            "without on_demand_fetch, a cache-hit request must still wait on fetch_lock"
+        );
+
+        cache.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), job)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_fresh_leased_lease_prevents_eviction_between_check_and_serve() {
+        // The gap this closes: a caller that re-derives its own lease after
+        // `ensure_fresh` returns (instead of carrying the one it already got)
+        // reopens the window for `evict` to rename the mirror away between
+        // the cache-hit check and the serve step. Carrying the same lease
+        // through `advertise_refs_leased` must not have that gap. See #96.
+        let (_dir, repo, _oids) = wanted_oids_fixture();
+        let mut cfg = test_git_config();
+        cfg.on_demand_fetch = true;
+        let cache = GitCache::new(cfg, Arc::new(Metrics::new()), None);
+
+        let (outcome, lease) = cache
+            .ensure_fresh_leased(&repo, false, true, true, b"", None)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, CacheOutcome::Cached));
+
+        let evictor = cache.clone();
+        let evict_name = repo.name.clone();
+        let evict_dir = repo.cache_dir.clone();
+        let evict = tokio::spawn(async move { evictor.evict(&evict_name, &evict_dir).await });
+        // Wait for a deterministic, observable signal that evict has actually
+        // started and reached its `readers.write()` call (it takes
+        // `fetch_lock` immediately before that, with no other await in
+        // between), rather than spinning a fixed number of `yield_now`s and
+        // hoping the scheduler ran it by then.
+        wait_until_fetch_lock_held(&cache, &repo.name).await;
+        assert!(
+            repo.cache_dir.join("HEAD").exists(),
+            "evict must not have run while the caller's lease is held"
+        );
+
+        // The serve step reuses the same lease: it must still see the mirror
+        // intact, proving there was no gap for `evict` to exploit.
+        cache
+            .advertise_refs_leased(&repo, None, lease)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), evict)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!repo.cache_dir.join("HEAD").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn evict_waits_for_an_in_flight_reader_before_renaming_the_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = RepoRef {
+            name: "repo.git".into(),
+            upstream_url: String::new(),
+            cache_dir: dir.path().to_owned(),
+        };
+        std::fs::write(repo.cache_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        // advertise_refs runs the binary without a cwd override (unlike
+        // `missing_oids`/`fetch`, which set `current_dir`), so the script
+        // must address the fifos by absolute path.
+        let binary = write_failing_git(
+            dir.path(),
+            &format!(
+                "printf x > {dir}/started\ni=0; while test ! -e {dir}/release; do i=$((i+1)); test $i -lt 200 || exit 1; sleep 0.05; done\n",
+                dir = repo.cache_dir.display()
+            ),
+        );
+        let cache = upload_pack_test_cache(binary.to_str().unwrap());
+
+        let worker = cache.clone();
+        let mirror = repo.clone();
+        let reader = tokio::spawn(async move { worker.advertise_refs(&mirror, None).await });
+
+        wait_for_marker(&repo.cache_dir.join("started"))
+            .await
+            .unwrap();
+
+        // The reader is in flight, holding the shared `readers` lock: eviction
+        // must wait rather than rename the mirror out from under it. See #96.
+        assert!(
+            cache.slot(&repo.name).await.readers.try_write().is_err(),
+            "an in-flight reader must hold the readers lock"
+        );
+
+        let evictor = cache.clone();
+        let evict_name = repo.name.clone();
+        let evict_dir = repo.cache_dir.clone();
+        let evict = tokio::spawn(async move { evictor.evict(&evict_name, &evict_dir).await });
+        // Wait for the same deterministic signal as above: evict holds
+        // `fetch_lock` only once it has reached the `readers.write()` call.
+        wait_until_fetch_lock_held(&cache, &repo.name).await;
+        assert!(repo.cache_dir.join("HEAD").exists());
+
+        tokio::fs::write(repo.cache_dir.join("release"), b"done")
+            .await
+            .unwrap();
+        reader.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), evict)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!repo.cache_dir.join("HEAD").exists());
+    }
+
+    /// Block until a spawned `evict()` for `name` holds `fetch_lock`, which it
+    /// only does once it has reached its `readers.write()` call (the only
+    /// await point past the lock, with no await in between) - a deterministic
+    /// stand-in for "evict has started and is now blocked on the readers
+    /// lock", used instead of spinning a fixed count of `yield_now`s.
+    #[tokio::test(start_paused = true)]
+    async fn missing_marker_does_not_block_the_runtime() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(wait_for_marker(&root.path().join("absent")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn disconnected_preparation_does_not_wait_for_the_writer() {
+        let (_dir, repo, _) = wanted_oids_fixture();
+        let mut cfg = test_git_config();
+        cfg.on_demand_fetch = true;
+        let cache = GitCache::new(cfg, Arc::new(Metrics::new()), None);
+        let slot = cache.slot(&repo.name).await;
+        let writer = slot.readers.write().await;
+        {
+            let request = cache.ensure_fresh_leased(&repo, true, true, true, b"", None);
+            tokio::pin!(request);
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx).is_pending()))
+                    .await
+            );
+            assert_eq!(cache.owners.len(), 1);
+        }
+        cache.owners.close();
+        tokio::time::timeout(Duration::from_secs(5), cache.owners.wait())
+            .await
+            .unwrap();
+        drop(writer);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_git_is_reaped_before_eviction_after_cancellation() {
+        for advertise in [true, false] {
+            let (root, repo, _) = wanted_oids_fixture();
+            let marker = root.path().join("pid");
+            let binary = write_failing_git(
+                root.path(),
+                &format!(
+                    "printf '%s' $$ > '{marker}.tmp'\nmv '{marker}.tmp' '{marker}'\nexec sleep 30\n",
+                    marker = marker.display(),
+                ),
+            );
+            let mut cfg = test_git_config();
+            cfg.on_demand_fetch = true;
+            cfg.git_binary = binary.to_string_lossy().into_owned();
+            let cache = GitCache::new(cfg, Arc::new(Metrics::new()), None);
+            let worker = cache.clone();
+            let mirror = repo.clone();
+            let request = tokio::spawn(async move {
+                if advertise {
+                    worker
+                        .advertise_refs(&mirror, Some("version=2"))
+                        .await
+                        .map(|_| ())
+                } else {
+                    let body = pkt_line(&format!("want {}\n", "1".repeat(40)));
+                    worker
+                        .ensure_fresh_leased(&mirror, false, true, false, &body, None)
+                        .await
+                        .map(|_| ())
+                }
+            });
+            wait_for_marker(&marker).await.unwrap();
+            let pid = std::fs::read_to_string(marker).unwrap().parse().unwrap();
+            assert!(!cache.try_evict(&repo.name, &repo.cache_dir).await.unwrap());
+            request.abort();
+            assert!(request.await.unwrap_err().is_cancelled());
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                cache.evict(&repo.name, &repo.cache_dir),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid).unwrap()),
+                Err(rustix::io::Errno::SRCH)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn try_evict_notifies_a_busy_fetch_without_renaming_the_mirror() {
+        let (_root, repo, _) = wanted_oids_fixture();
+        let cache = GitCache::new(test_git_config(), Arc::new(Metrics::new()), None);
+        let slot = cache.slot(&repo.name).await;
+        let mut requests = slot.evict_requests.subscribe();
+        let guard = slot.fetch_lock.try_lock().unwrap();
+
+        let evicted = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.try_evict(&repo.name, &repo.cache_dir),
+        )
+        .await
+        .expect("opportunistic eviction must not wait for fetch")
+        .unwrap();
+        assert!(!evicted);
+        assert!(requests.has_changed().unwrap());
+        assert_eq!(*requests.borrow_and_update(), 1);
+        assert!(repo.cache_dir.join("HEAD").exists());
+
+        drop(guard);
+        assert!(cache.try_evict(&repo.name, &repo.cache_dir).await.unwrap());
+        assert!(!repo.cache_dir.exists());
+        assert!(cache.try_evict(&repo.name, &repo.cache_dir).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn evict_reports_cleanup_failure_and_releases_locks() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo.git");
+        let trash = root
+            .path()
+            .join(format!("repo.git{}", crate::repo::EVICTING_SUFFIX));
+        let cache = GitCache::new(test_git_config(), Arc::new(Metrics::new()), None);
+        let slot = cache.slot("repo.git").await;
+        std::fs::write(&trash, b"not a directory").unwrap();
+
+        for opportunistic in [false, true] {
+            let result = if opportunistic {
+                cache.try_evict("repo.git", &repo).await.map(|_| ())
+            } else {
+                cache.evict("repo.git", &repo).await
+            };
+            assert_eq!(result.unwrap_err().to_string(), "remove evicted mirror");
+            assert!(slot.fetch_lock.try_lock().is_ok());
+            assert!(slot.readers.try_write().is_ok());
+            assert_eq!(std::fs::read(&trash).unwrap(), b"not a directory");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_fast_path_object_check_retries_under_fetch_lock() {
+        let (root, repo, oids) = wanted_oids_fixture();
+        let binary = write_failing_git(
+            root.path(),
+            "if [ \"$1\" = cat-file ] && [ ! -e checked ]; then\n  touch checked; exit 1\nfi\nexec git \"$@\"\n",
+        );
+        let mut cfg = test_git_config();
+        cfg.on_demand_fetch = true;
+        cfg.git_binary = binary.to_string_lossy().into_owned();
+        let cache = GitCache::new(cfg, Arc::new(Metrics::new()), None);
+        let body = pkt_line(&format!("want {}\n", oids[0]));
+
+        let (outcome, _lease) = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.ensure_fresh_leased(&repo, false, true, false, &body, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(repo.cache_dir.join("checked").exists());
+        assert!(matches!(outcome, CacheOutcome::Cached));
+        git_test_command(&repo.cache_dir, &["cat-file", "-e", &oids[0]]);
+    }
+
+    async fn wait_for_marker(path: &Path) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("waiting for child marker")
+    }
+
+    async fn wait_until_fetch_lock_held(cache: &GitCache, name: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match cache.slot(name).await.fetch_lock.try_lock() {
+                    Err(_) => return,
+                    Ok(guard) => drop(guard),
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("evict must take fetch_lock within 5s");
     }
 
     #[cfg(unix)]
@@ -2672,6 +3317,50 @@ mod tests {
         assert_eq!(missing.len(), oids.len());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_git_pipe_error_is_preserved_after_reaping() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            collect_local_output(
+                &mut child,
+                None,
+                &CancellationToken::new(),
+                tokio::io::empty(),
+                FailingReader,
+            ),
+        )
+        .await
+        .expect("pipe error must stop and reap the child")
+        .unwrap_err();
+        let error = error.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "read failed");
+        assert!(child.id().is_none());
+        assert_eq!(child.wait().await.unwrap().signal(), Some(9));
+    }
+
+    #[tokio::test]
+    async fn cancelled_local_git_does_not_spawn_a_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = Command::new(dir.path().join("missing-git"));
+        let token = CancellationToken::new();
+        token.cancel();
+        let error = local_output(cmd, None, &token).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<UpstreamStopped>(),
+            Some(UpstreamStopped::Cancelled)
+        ));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn cancelled_upstream_does_not_spawn_a_command() {
         let dir = tempfile::tempdir().unwrap();
@@ -2748,7 +3437,7 @@ mod tests {
         let slot = cache.slot(&repo.name).await;
         let guard = slot.fetch_lock.lock().await;
         let wants = HashSet::new();
-        let waiter = cache.ensure_fresh_owned(&repo, true, &wants, None);
+        let waiter = cache.ensure_fresh_owned(&repo, true, &wants, false, false, None);
         let shutdown = async {
             cache.shutdown();
         };
@@ -3156,7 +3845,7 @@ mod tests {
         let head = std::fs::read(repo.cache_dir.join("HEAD")).unwrap();
         let mut trash = repo.cache_dir.as_os_str().to_owned();
         trash.push(crate::repo::EVICTING_SUFFIX);
-        let trash = std::path::PathBuf::from(trash);
+        let trash = PathBuf::from(trash);
         std::fs::write(&trash, b"keep this file").unwrap();
         let cache = upload_pack_test_cache("git");
         let error = cache.evict(&repo.name, &repo.cache_dir).await.unwrap_err();
@@ -3291,6 +3980,130 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn committed_pin_cleanup_survives_disconnect_and_shutdown() {
+        for enabled in [false, true] {
+            let (dir, repo, oids) = wanted_oids_fixture();
+            let marker = dir.path().join("prune-started");
+            let release = dir.path().join("release");
+            let binary = write_failing_git(
+                dir.path(),
+                &format!(
+                    "if [ \"$1\" = for-each-ref ] && [ ! -e '{release}' ]; then\n  if [ ! -e '{marker}' ]; then touch '{marker}'; exit 7; fi\n  touch '{marker}.retry'\n  i=0; while [ ! -e '{release}' ]; do i=$((i+1)); test $i -lt 80 || exit 8; sleep 0.05; done\nfi\nexec git \"$@\"\n",
+                    marker = marker.display(),
+                    release = release.display(),
+                ),
+            );
+            let mut cfg = test_git_config();
+            cfg.max_wants = 1;
+            cfg.fetch_ttl = Duration::ZERO;
+            cfg.on_demand_fetch = enabled;
+            cfg.git_binary = binary.to_string_lossy().into_owned();
+            let cache = GitCache::new(cfg, Arc::new(Metrics::new()), None);
+            git_test_command(
+                &repo.cache_dir,
+                &[
+                    "fetch",
+                    "-q",
+                    "origin",
+                    &format!("{}:{PROXY_WANTS_NS}/{}", oids[0], oids[0]),
+                ],
+            );
+            let refs = || {
+                git_test_command(
+                    &repo.cache_dir,
+                    &["for-each-ref", "--format=%(objectname)", PROXY_WANTS_NS],
+                )
+            };
+            let worker = cache.clone();
+            let mirror = repo.clone();
+            let body = pkt_line(&format!("want {}\n", oids[1]));
+            let request = tokio::spawn(async move {
+                worker
+                    .ensure_fresh_leased(&mirror, false, true, false, &body, None)
+                    .await
+            });
+            wait_for_marker(&dir.path().join("prune-started.retry"))
+                .await
+                .unwrap();
+            assert_eq!(refs().lines().count(), 2);
+            request.abort();
+            assert!(matches!(request.await, Err(error) if error.is_cancelled()));
+            assert!(cache.slot(&repo.name).await.fetch_lock.try_lock().is_err());
+            if enabled {
+                cache.shutdown();
+            }
+            std::fs::write(release, b"").unwrap();
+            if enabled {
+                tokio::time::timeout(Duration::from_secs(5), cache.wait_for_shutdown())
+                    .await
+                    .unwrap();
+            } else {
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    cache.ensure_fresh(&repo, true, b"", None),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(matches!(outcome, CacheOutcome::Fetched));
+            }
+            assert_eq!(refs().lines().count(), 1);
+            assert!(cache.slot(&repo.name).await.fetch_lock.try_lock().is_ok());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pin_cleanup_times_out_reaps_and_retries() {
+        let (root, repo, oids) = wanted_oids_fixture();
+        for oid in oids {
+            git_test_command(
+                &repo.cache_dir,
+                &[
+                    "fetch",
+                    "-q",
+                    "origin",
+                    &format!("{oid}:{PROXY_WANTS_NS}/{oid}"),
+                ],
+            );
+        }
+        let binary = write_failing_git(
+            root.path(),
+            "if [ \"$1\" = for-each-ref ]; then\n  if [ ! -e prune.pid ]; then\n    printf '%s' $$ > prune.tmp; mv prune.tmp prune.pid\n    exec sleep 30\n  fi\nfi\nexec git \"$@\"\n",
+        );
+        let mut cfg = test_git_config();
+        cfg.max_wants = 1;
+        cfg.git_binary = binary.to_string_lossy().into_owned();
+        let cache = GitCache::new(cfg, Arc::new(Metrics::new()), None);
+        let slot = cache.slot(&repo.name).await;
+        let _guard = slot.fetch_lock.try_lock().unwrap();
+        let prune = cache.finish_pin_write(&repo);
+        tokio::pin!(prune);
+
+        // Drive the deadline only after the first Git process has started.
+        let marker = repo.cache_dir.join("prune.pid");
+        tokio::select! {
+            () = &mut prune => panic!("cleanup completed before the timeout"),
+            result = wait_for_marker(&marker) => result.unwrap(),
+        }
+        let pid = std::fs::read_to_string(marker).unwrap().parse().unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(5), prune)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid).unwrap()),
+            Err(rustix::io::Errno::SRCH)
+        );
+        let refs = git_test_command(&repo.cache_dir, &["for-each-ref", PROXY_WANTS_NS]);
+        assert_eq!(refs.lines().count(), 1);
     }
 
     #[cfg(unix)]
@@ -3626,6 +4439,30 @@ mod tests {
         assert!(parse_wants(b"zzzz").is_empty()); // non-hex length prefix
         // A length that runs past the buffer is ignored rather than panicking.
         assert!(parse_wants(b"0099want ").is_empty());
+    }
+
+    #[test]
+    fn is_ls_refs_command_recognizes_only_the_literal_v2_command_line() {
+        assert!(is_ls_refs_command(&pkt_line("command=ls-refs")));
+        assert!(is_ls_refs_command(&pkt_line("command=ls-refs\n")));
+        // A real request has more pkt-lines after the command, which must not
+        // defeat recognition of the (always-first) command line.
+        let mut full = pkt_line("command=ls-refs");
+        full.extend_from_slice(&pkt_line("peel"));
+        full.extend_from_slice(b"0000");
+        assert!(is_ls_refs_command(&full));
+
+        assert!(!is_ls_refs_command(&pkt_line("command=fetch")));
+        assert!(!is_ls_refs_command(b""));
+        // v0/v1 negotiation has no `command=` line at all.
+        assert!(!is_ls_refs_command(&pkt_line(&format!(
+            "want {}\n",
+            "a".repeat(40)
+        ))));
+        // Malformed framing: ignored rather than panicking.
+        assert!(!is_ls_refs_command(b"xyz"));
+        assert!(!is_ls_refs_command(b"zzzz"));
+        assert!(!is_ls_refs_command(b"0099command=ls-refs"));
     }
 
     #[tokio::test]
