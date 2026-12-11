@@ -11,7 +11,7 @@ WORKDIR /src
 COPY . .
 RUN cargo build --release --locked --bin git-cache-proxy
 
-FROM alpine:3.24 AS runtime
+FROM alpine:3.25 AS runtime
 # Upgrade pre-installed base packages (busybox, openssl) so rebuilds pick up
 # Alpine security fixes between base-image point releases.
 # The cache root is created owned by the runtime user so the image works as
