@@ -83,6 +83,15 @@ pub enum RefreshResult {
     Skipped,
 }
 
+/// The `result` label on `mirror_index_total`.
+#[derive(Debug, Clone, Copy)]
+pub enum MirrorIndexResult {
+    Ok,
+    Error,
+    /// An eviction cancelled the indexing pass.
+    Preempted,
+}
+
 /// The `result` label on `auth_validations_total`.
 #[derive(Debug, Clone, Copy)]
 pub enum ValidationResult {
@@ -159,6 +168,16 @@ impl ValidationResult {
     }
 }
 
+impl MirrorIndexResult {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Error => "error",
+            Self::Preempted => "preempted",
+        }
+    }
+}
+
 pub struct Metrics {
     pub registry: Registry,
     /// `requests_total{kind, result, repo}` - kind = info_refs | upload_pack |
@@ -220,6 +239,12 @@ pub struct Metrics {
     /// the first packfile byte (sideband-1 pack payload or raw `PACK` header),
     /// isolating pack computation from client download drain.
     upload_pack_pack_start: HistogramVec,
+    /// `mirror_index_total{result}` - background mirror indexing runs;
+    /// result = ok | error | preempted. Shutdown is not counted.
+    mirror_index: IntCounterVec,
+    /// `mirror_index_duration_seconds{repo}` - wall-clock duration of successful
+    /// background mirror indexing runs (`commit-graph` + scoped MIDX bitmap).
+    mirror_index_duration: HistogramVec,
 }
 
 impl Metrics {
@@ -327,6 +352,23 @@ impl Metrics {
             &["repo"],
         )
         .expect("valid metric");
+        let mirror_index = IntCounterVec::new(
+            Opts::new(
+                "gitcacheproxy_mirror_index_total",
+                "Background mirror indexing runs by result (ok/error/preempted)",
+            ),
+            &["result"],
+        )
+        .expect("valid metric");
+        let mirror_index_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "gitcacheproxy_mirror_index_duration_seconds",
+                "Background mirror indexing duration in seconds",
+            )
+            .buckets(DURATION_BUCKETS.to_vec()),
+            &["repo"],
+        )
+        .expect("valid metric");
         registry
             .register(Box::new(requests.clone()))
             .expect("register requests");
@@ -372,6 +414,12 @@ impl Metrics {
         registry
             .register(Box::new(upload_pack_pack_start.clone()))
             .expect("register upload_pack_pack_start");
+        registry
+            .register(Box::new(mirror_index.clone()))
+            .expect("register mirror_index");
+        registry
+            .register(Box::new(mirror_index_duration.clone()))
+            .expect("register mirror_index_duration");
         Self {
             registry,
             requests,
@@ -389,6 +437,8 @@ impl Metrics {
             upstream_duration,
             serve_duration,
             upload_pack_pack_start,
+            mirror_index,
+            mirror_index_duration,
         }
     }
 
@@ -489,6 +539,20 @@ impl Metrics {
             .observe(seconds);
     }
 
+    /// Record one background mirror indexing outcome (ok / error / preempted).
+    pub fn record_mirror_index(&self, result: MirrorIndexResult) {
+        self.mirror_index
+            .with_label_values(&[result.as_str()])
+            .inc();
+    }
+
+    /// Observe a successful background mirror indexing run's duration.
+    pub fn observe_mirror_index(&self, repo: &str, seconds: f64) {
+        self.mirror_index_duration
+            .with_label_values(&[repo])
+            .observe(seconds);
+    }
+
     pub fn gather(&self) -> String {
         let mut buf = Vec::new();
         let enc = TextEncoder::new();
@@ -531,6 +595,10 @@ mod tests {
         m.observe_upstream(UpstreamOp::Clone, "group/foo.git", 1.5);
         m.observe_serve(ServeKind::UploadPack, "group/foo.git", 2.0);
         m.observe_upload_pack_pack_start("group/foo.git", 0.5);
+        m.record_mirror_index(MirrorIndexResult::Ok);
+        m.record_mirror_index(MirrorIndexResult::Error);
+        m.record_mirror_index(MirrorIndexResult::Preempted);
+        m.observe_mirror_index("group/foo.git", 12.0);
 
         let out = m.gather();
         assert!(out.contains("gitcacheproxy_cache_bytes 2048"));
@@ -555,6 +623,12 @@ mod tests {
         ));
         assert!(out.contains(
             r#"gitcacheproxy_upload_pack_pack_start_seconds_count{repo="group/foo.git"} 1"#
+        ));
+        assert!(out.contains(r#"gitcacheproxy_mirror_index_total{result="ok"} 1"#));
+        assert!(out.contains(r#"gitcacheproxy_mirror_index_total{result="error"} 1"#));
+        assert!(out.contains(r#"gitcacheproxy_mirror_index_total{result="preempted"} 1"#));
+        assert!(out.contains(
+            r#"gitcacheproxy_mirror_index_duration_seconds_count{repo="group/foo.git"} 1"#
         ));
         assert!(out.contains(
             r#"gitcacheproxy_requests_total{kind="info_refs",repo="group/foo.git",result="ok"} 1"#

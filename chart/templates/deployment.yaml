@@ -85,6 +85,10 @@ spec:
               value: {{ .Values.config.maxConcurrentRequests | quote }}
             - name: GITCACHEPROXY_MAX_DECODED_BODY_MB
               value: {{ .Values.config.maxDecodedBodyMb | quote }}
+            {{- if .Values.config.mirrorIndex }}
+            - name: GITCACHEPROXY_MIRROR_INDEX
+              value: "true"
+            {{- end }}
             - name: GITCACHEPROXY_LOG
               value: {{ .Values.config.logLevel | quote }}
             - name: GITCACHEPROXY_LOG_FORMAT
