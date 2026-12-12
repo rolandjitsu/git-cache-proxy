@@ -40,8 +40,10 @@ cargo test --all-features
   with `error Line is too long, N exceeds the max length of 72` on a longer line. A line that
   cannot be wrapped (one unbreakable token, or a long URL or path at its end) is exempt;
   ordinary prose is not, even when it ends in a long token.
-- Disclose AI with an `Assisted-by: Claude:claude-opus-4-8` trailer. Never `Co-Authored-By`, and
-  never add a human's `Signed-off-by`.
+- Disclose AI with an `Assisted-by: <agent>:<model-version>` trailer using your actual agent and
+  full model version (for example, `Assisted-by: Claude:claude-opus-4-8`; if your runtime does not
+  expose the exact model version, ask or use the model family). Never `Co-Authored-By`, and never
+  add a human's `Signed-off-by`.
 
 ## Tests
 
