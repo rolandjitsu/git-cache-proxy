@@ -19,9 +19,10 @@ A Conventional Commits subject in the present tense, imperative voice (`feat: ad
 not `feat: added fetch TTL` or `feat: adds fetch TTL`), then an imperative body that explains
 *why* when it is not obvious, wrapped at ~72 columns, ASCII only (no em-dash, no `--`).
 
-AI-assisted commits disclose the assistant with an `Assisted-by:` trailer, following the kernel
+AI-assisted commits disclose the assistant with an `Assisted-by: <agent>:<model-version>` trailer
+matching the actual agent and full model version used, following the kernel
 [coding-assistants guidance](https://docs.kernel.org/process/coding-assistants.html). Do not use
-`Co-Authored-By`.
+`Co-Authored-By`. For example:
 
 ```
 feat(git): coalesce concurrent fetches per repo
