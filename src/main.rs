@@ -23,6 +23,7 @@ use git_cache_proxy::{auth, evict, git, lfs, metrics, repo, server};
 async fn main() -> Result<()> {
     let cfg = Config::parse();
     cfg.validate_refresh()?;
+    cfg.validate_mirror_exclude_refs()?;
     // Hold the non-blocking writer's guard for the whole process; its drop flushes
     // any buffered log lines on exit.
     let _log_guard = init_tracing(&cfg.log, cfg.log_format);
@@ -72,6 +73,7 @@ async fn main() -> Result<()> {
         pack_window_memory: cfg.pack_window_memory.clone(),
         refresh: cfg.refresh_config(),
         mirror_index: cfg.mirror_index,
+        mirror_exclude_refs: cfg.mirror_exclude_refs.clone(),
     };
 
     let metrics = Arc::new(metrics::Metrics::new());

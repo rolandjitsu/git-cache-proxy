@@ -329,6 +329,19 @@ pub struct Config {
     #[arg(long, env = "GITCACHEPROXY_MIRROR_INDEX")]
     pub mirror_index: bool,
 
+    /// Ref patterns to exclude from mirror clones and refreshes (e.g.
+    /// `refs/pull/*`). Repeatable or comma-delimited. Applies to new clones and
+    /// future fetches; existing mirrors keep previously fetched refs until
+    /// re-cloned. Protocol v2 clients still see and fetch excluded refs on
+    /// demand via live `ls-refs` and targeted SHA fetch; v0/v1 clients only see
+    /// non-excluded refs.
+    #[arg(
+        long = "mirror-exclude-ref",
+        env = "GITCACHEPROXY_MIRROR_EXCLUDE_REFS",
+        value_delimiter = ','
+    )]
+    pub mirror_exclude_refs: Vec<String>,
+
     /// Log filter directive (e.g. `info`, `git_cache_proxy=debug,tower=warn`).
     /// Overridden by the `RUST_LOG` environment variable when set.
     #[arg(long, env = "GITCACHEPROXY_LOG", default_value = "info")]
@@ -386,6 +399,32 @@ impl Config {
         }
         Ok(())
     }
+
+    /// Validate `--mirror-exclude-ref` patterns before touching the cache.
+    pub fn validate_mirror_exclude_refs(&self) -> Result<()> {
+        validate_mirror_exclude_refs(&self.mirror_exclude_refs)
+    }
+}
+
+/// Reject ref-exclusion patterns that are not clean `refs/...` refspecs, so
+/// prepending `^` can never pass a git option or mapping refspec.
+pub fn validate_mirror_exclude_refs(patterns: &[String]) -> Result<()> {
+    for pattern in patterns {
+        if !pattern.starts_with("refs/")
+            || pattern == "refs/"
+            || !pattern.is_ascii()
+            || pattern.contains(':')
+            || pattern.contains("..")
+            || pattern
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            bail!(
+                "--mirror-exclude-ref {pattern:?} must be an ASCII refs/... pattern without ':', '..', whitespace, or control characters"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -443,5 +482,44 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(err.contains("--upstream-auth-header"), "{err}");
+    }
+
+    #[test]
+    fn mirror_exclude_ref_validation_accepts_ref_patterns_and_rejects_malformed() {
+        assert!(validate_mirror_exclude_refs(&[]).is_ok());
+        assert!(
+            validate_mirror_exclude_refs(&[
+                "refs/pull/*".into(),
+                "refs/environments/*".into(),
+                "refs/tags/nightly-*".into(),
+            ])
+            .is_ok()
+        );
+        for bad in [
+            "",
+            "refs/",
+            "^refs/pull/*",
+            "--upload-pack=sh",
+            "refs/pull/*:refs/pull/*",
+            "refs/pull/..",
+            "refs/pull/a b",
+            "refs/pull/\n",
+            "refs/pull/\u{00e9}",
+        ] {
+            let err = validate_mirror_exclude_refs(&[bad.into()])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("--mirror-exclude-ref"), "{bad:?}: {err}");
+        }
+        let cfg = Config::try_parse_from([
+            "git-cache-proxy",
+            "--upstream",
+            "https://example.com",
+            "--mirror-exclude-ref",
+            "refs/pull/*,refs/notes/*",
+        ])
+        .unwrap();
+        assert_eq!(cfg.mirror_exclude_refs, ["refs/pull/*", "refs/notes/*"]);
+        assert!(cfg.validate_mirror_exclude_refs().is_ok());
     }
 }

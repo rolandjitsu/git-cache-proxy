@@ -89,6 +89,10 @@ spec:
             - name: GITCACHEPROXY_MIRROR_INDEX
               value: "true"
             {{- end }}
+            {{- if .Values.config.mirrorExcludeRefs }}
+            - name: GITCACHEPROXY_MIRROR_EXCLUDE_REFS
+              value: {{ join "," .Values.config.mirrorExcludeRefs | quote }}
+            {{- end }}
             - name: GITCACHEPROXY_LOG
               value: {{ .Values.config.logLevel | quote }}
             - name: GITCACHEPROXY_LOG_FORMAT

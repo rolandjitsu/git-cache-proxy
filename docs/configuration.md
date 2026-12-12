@@ -34,6 +34,7 @@ Every flag has an environment-variable equivalent.
 | `--pack-threads`         | `GITCACHEPROXY_PACK_THREADS`         | -                            | git `pack.threads` when serving: delta-search threads per `pack-objects` (unset = one per CPU) |
 | `--pack-window-memory`   | `GITCACHEPROXY_PACK_WINDOW_MEMORY`   | -                            | git `pack.windowMemory` when serving: delta window memory per `pack-objects` thread, e.g. `64m` (unset = unlimited) |
 | `--mirror-index`         | `GITCACHEPROXY_MIRROR_INDEX`         | `false`                      | Build `commit-graph` and scoped MIDX reachability bitmaps (`refs/heads`, `refs/tags`) in the background after clones and full-ref fetches |
+| `--mirror-exclude-ref`   | `GITCACHEPROXY_MIRROR_EXCLUDE_REFS`  | -                            | Ref patterns to exclude from mirror clones and refreshes (repeatable or comma-delimited, e.g. `refs/pull/*`). Applies to new clones and future fetches (existing mirrors retain previously fetched refs until re-cloned). Protocol v2 clients still see and fetch excluded refs on demand via live `ls-refs` and targeted SHA fetch; v0/v1 clients only see non-excluded refs |
 | `--log`                  | `GITCACHEPROXY_LOG`                  | `info`                       | Log filter directive (e.g. `info`, `git_cache_proxy=debug,tower=warn`). Overridden by `RUST_LOG` |
 | `--log-format`           | `GITCACHEPROXY_LOG_FORMAT`           | `text`                       | Log output format: `text` or `json`                                            |
 

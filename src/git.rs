@@ -246,6 +246,8 @@ pub struct GitConfig {
     /// Build `commit-graph` and scoped MIDX bitmaps in the background after
     /// clones and full-ref fetches.
     pub mirror_index: bool,
+    /// Ref patterns (`refs/...`) excluded from mirror clones and refreshes.
+    pub mirror_exclude_refs: Vec<String>,
 }
 
 /// Settings for [`GitCache::start_refresh`]. Callers validate them with
@@ -1435,22 +1437,26 @@ impl GitCache {
         // sync. The client then negotiates whatever ref it wants via upload-pack, so
         // the mirror can serve any branch/tag/sha the origin has - never HEAD-only.
         let started = Instant::now();
-        let mut cmd = self.fetch_cmd(cred);
-        cmd.arg("clone")
-            .arg("--mirror")
-            .arg("--quiet")
-            .arg(&repo.upstream_url)
-            .arg(&tmp);
-        if let Err(error) = run_upstream(
-            &mut cmd,
-            "clone",
-            &repo.name,
-            Some(&tmp),
-            self.upstream_timeout,
-            &self.shutdown,
-        )
-        .await
-        {
+        let result = if self.cfg.mirror_exclude_refs.is_empty() {
+            let mut cmd = self.fetch_cmd(cred);
+            cmd.arg("clone")
+                .arg("--mirror")
+                .arg("--quiet")
+                .arg(&repo.upstream_url)
+                .arg(&tmp);
+            run_upstream(
+                &mut cmd,
+                "clone",
+                &repo.name,
+                Some(&tmp),
+                self.upstream_timeout,
+                &self.shutdown,
+            )
+            .await
+        } else {
+            self.clone_filtered_mirror(repo, &tmp, cred).await
+        };
+        if let Err(error) = result {
             self.upstream_failed(UpstreamOp::Clone, "request", repo, cred, started, &error);
             return Err(error);
         }
@@ -1465,6 +1471,81 @@ impl GitCache {
         self.mark_changed(repo);
         self.record_fetch_success(repo, cred).await;
         self.enqueue_mirror_index(repo);
+        Ok(())
+    }
+
+    /// Clone a bare mirror while excluding `mirror_exclude_refs`. Uses one
+    /// `ls-remote --symref HEAD` probe to learn upstream `HEAD` and object
+    /// format (`sha1`/`sha256`), then initializes a bare staging repo and
+    /// fetches `+refs/*:refs/*` minus `PROXY_WANTS_NS` and the excluded refs.
+    async fn clone_filtered_mirror(
+        &self,
+        repo: &RepoRef,
+        tmp: &Path,
+        cred: Option<&str>,
+    ) -> Result<()> {
+        let mut probe = self.fetch_cmd(cred);
+        probe
+            .arg("ls-remote")
+            .arg("--symref")
+            .arg(&repo.upstream_url)
+            .arg("HEAD");
+        let stdout = run_upstream_stdout(
+            &mut probe,
+            "clone",
+            &repo.name,
+            self.upstream_timeout,
+            &self.shutdown,
+        )
+        .await?;
+        let head = parse_ls_remote_head(&stdout);
+
+        clean_staging(tmp).await?;
+        let init_and_fetch = async {
+            let mut init = Command::new(&self.cfg.git_binary);
+            init.args([
+                "init",
+                "--bare",
+                "--quiet",
+                &format!("--object-format={}", head.object_format),
+            ])
+            .arg(tmp);
+            run_local_ok(init, "git init --bare", &self.shutdown).await?;
+
+            let mut fetch = self.fetch_cmd(cred);
+            fetch
+                .current_dir(tmp)
+                .arg("fetch")
+                .arg("--prune")
+                .arg("--no-tags")
+                .arg("--quiet")
+                .arg(&repo.upstream_url)
+                .arg("+refs/*:refs/*")
+                .arg(format!("^{PROXY_WANTS_NS}/*"));
+            for pattern in &self.cfg.mirror_exclude_refs {
+                fetch.arg(format!("^{pattern}"));
+            }
+            run_upstream(
+                &mut fetch,
+                "clone",
+                &repo.name,
+                None,
+                self.upstream_timeout,
+                &self.shutdown,
+            )
+            .await?;
+
+            if let Some(target) = &head.symref {
+                let mut sym = Command::new(&self.cfg.git_binary);
+                sym.current_dir(tmp).args(["symbolic-ref", "HEAD", target]);
+                run_local_ok(sym, "git symbolic-ref HEAD", &self.shutdown).await?;
+            }
+            Ok(())
+        };
+        if let Err(error) = init_and_fetch.await {
+            let _ = clean_staging(tmp).await;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1487,12 +1568,20 @@ impl GitCache {
         cmd.current_dir(&repo.cache_dir)
             .arg("fetch")
             .arg("--prune")
-            .arg("--quiet")
-            .arg(&repo.upstream_url)
+            .arg("--quiet");
+        if !self.cfg.mirror_exclude_refs.is_empty() {
+            // `--no-tags` stops Git from auto-following excluded tags back in;
+            // non-excluded tags are still fetched explicitly by `+refs/*:refs/*`.
+            cmd.arg("--no-tags");
+        }
+        cmd.arg(&repo.upstream_url)
             // Mirror refspec, minus the local-only pin namespace: `--prune` would
             // otherwise drop those refs as "not on upstream" (see `prune_wants`).
             .arg("+refs/*:refs/*")
             .arg(format!("^{PROXY_WANTS_NS}/*"));
+        for pattern in &self.cfg.mirror_exclude_refs {
+            cmd.arg(format!("^{pattern}"));
+        }
         if let Err(error) = run_upstream(
             &mut cmd,
             "fetch",
@@ -1839,6 +1928,37 @@ pub fn validate_upstream_timeout(timeout: Duration) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct UpstreamHead {
+    symref: Option<String>,
+    object_format: &'static str,
+}
+
+fn parse_ls_remote_head(stdout: &[u8]) -> UpstreamHead {
+    let mut symref = None;
+    let mut object_format = "sha1";
+    for line in String::from_utf8_lossy(stdout).lines() {
+        if let Some(rest) = line.strip_prefix("ref: ") {
+            if let Some((target, name)) = rest.split_once('\t')
+                && name == "HEAD"
+                && target.starts_with("refs/")
+            {
+                symref = Some(target.to_string());
+            }
+        } else if let Some((oid, name)) = line.split_once('\t')
+            && name == "HEAD"
+            && oid.len() == 64
+            && oid.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            object_format = "sha256";
+        }
+    }
+    UpstreamHead {
+        symref,
+        object_format,
+    }
+}
+
 // The caller holds the repository lock throughout retries. Never retry local
 // upload-pack: once its response starts streaming it cannot be replayed safely.
 async fn run_upstream(
@@ -1849,9 +1969,37 @@ async fn run_upstream(
     budget: Duration,
     cancellation: &CancellationToken,
 ) -> Result<()> {
+    run_upstream_inner(cmd, operation, repo, staging, budget, cancellation, false)
+        .await
+        .map(|_| ())
+}
+
+async fn run_upstream_stdout(
+    cmd: &mut Command,
+    operation: &str,
+    repo: &str,
+    budget: Duration,
+    cancellation: &CancellationToken,
+) -> Result<Vec<u8>> {
+    run_upstream_inner(cmd, operation, repo, None, budget, cancellation, true).await
+}
+
+async fn run_upstream_inner(
+    cmd: &mut Command,
+    operation: &str,
+    repo: &str,
+    staging: Option<&Path>,
+    budget: Duration,
+    cancellation: &CancellationToken,
+    capture_stdout: bool,
+) -> Result<Vec<u8>> {
     let deadline = Instant::now() + budget;
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
@@ -1867,26 +2015,38 @@ async fn run_upstream(
             clean_staging(path).await?;
         }
         let mut child = cmd.spawn().context("spawn upstream git")?;
+        let stdout = child.stdout.take();
         let mut stderr = child.stderr.take().context("upstream git: no stderr")?;
         let operation_result = async {
-            // Drain all output but retain only a bounded diagnostic tail.
-            let mut tail = Vec::new();
-            let mut chunk = [0_u8; 4096];
-            loop {
-                let count = stderr
-                    .read(&mut chunk)
-                    .await
-                    .context("read upstream git stderr")?;
-                if count == 0 {
-                    break;
+            let (out, tail) = tokio::join!(
+                async {
+                    let mut buf = Vec::new();
+                    if let Some(mut s) = stdout {
+                        s.read_to_end(&mut buf).await?;
+                    }
+                    std::io::Result::Ok(buf)
+                },
+                async {
+                    // Drain all stderr but retain only a bounded diagnostic tail.
+                    let mut tail = Vec::new();
+                    let mut chunk = [0_u8; 4096];
+                    loop {
+                        let count = stderr.read(&mut chunk).await?;
+                        if count == 0 {
+                            break;
+                        }
+                        tail.extend_from_slice(&chunk[..count]);
+                        if tail.len() > MAX_UPSTREAM_STDERR_BYTES {
+                            tail.drain(..tail.len() - MAX_UPSTREAM_STDERR_BYTES);
+                        }
+                    }
+                    std::io::Result::Ok(tail)
                 }
-                tail.extend_from_slice(&chunk[..count]);
-                if tail.len() > MAX_UPSTREAM_STDERR_BYTES {
-                    tail.drain(..tail.len() - MAX_UPSTREAM_STDERR_BYTES);
-                }
-            }
+            );
+            let out = out.context("read upstream git stdout")?;
+            let tail = tail.context("read upstream git stderr")?;
             let status = child.wait().await.context("wait for upstream git")?;
-            Ok::<_, anyhow::Error>((status, tail))
+            Ok::<_, anyhow::Error>((status, out, tail))
         };
         let result = tokio::select! {
             biased;
@@ -1894,7 +2054,7 @@ async fn run_upstream(
             _ = tokio::time::sleep_until(deadline) => Err(UpstreamStopped::TimedOut.into()),
             result = operation_result => result,
         };
-        let (status, tail) = match result {
+        let (status, out, tail) = match result {
             Ok(result) => result,
             Err(error) => {
                 stop_upstream(&mut child).await;
@@ -1905,7 +2065,7 @@ async fn run_upstream(
             }
         };
         if status.success() {
-            return Ok(());
+            return Ok(out);
         }
         if let Some(path) = staging {
             clean_staging(path).await?;
@@ -7135,6 +7295,175 @@ mod tests {
                 .metrics
                 .gather()
                 .contains("gitcacheproxy_mirror_index_total")
+        );
+    }
+
+    #[test]
+    fn parse_ls_remote_head_handles_sha1_sha256_detached_and_empty() {
+        let sha1 = "a".repeat(40);
+        let sha256 = "b".repeat(64);
+        assert_eq!(
+            parse_ls_remote_head(format!("ref: refs/heads/main\tHEAD\n{sha1}\tHEAD\n").as_bytes()),
+            UpstreamHead {
+                symref: Some("refs/heads/main".into()),
+                object_format: "sha1",
+            }
+        );
+        assert_eq!(
+            parse_ls_remote_head(
+                format!("ref: refs/heads/trunk\tHEAD\n{sha256}\tHEAD\n").as_bytes()
+            ),
+            UpstreamHead {
+                symref: Some("refs/heads/trunk".into()),
+                object_format: "sha256",
+            }
+        );
+        assert_eq!(
+            parse_ls_remote_head(format!("{sha1}\tHEAD\n").as_bytes()),
+            UpstreamHead {
+                symref: None,
+                object_format: "sha1",
+            }
+        );
+        assert_eq!(
+            parse_ls_remote_head(b"ref: bad\tOTHER\n"),
+            UpstreamHead {
+                symref: None,
+                object_format: "sha1",
+            }
+        );
+        assert_eq!(
+            parse_ls_remote_head(b""),
+            UpstreamHead {
+                symref: None,
+                object_format: "sha1",
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mirror_exclude_refs_filters_cold_clone_refresh_sha256_and_cleans_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("upstream.git");
+        git_test_command(dir.path(), &["init", "-q", "-b", "trunk", "upstream.git"]);
+        git_test_command(&source, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let base = git_test_command(&source, &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+        git_test_command(&source, &["tag", "-a", "v1", "-m", "release", &base]);
+        // Add a PR ref pointing to a separate commit so excluding `refs/pull/*` omits both ref and object.
+        git_test_command(&source, &["checkout", "-q", "-b", "pr-branch"]);
+        git_test_command(&source, &["commit", "-q", "--allow-empty", "-m", "pr-only"]);
+        let pr_oid = git_test_command(&source, &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+        git_test_command(&source, &["update-ref", "refs/pull/1/head", &pr_oid]);
+        git_test_command(&source, &["checkout", "-q", "trunk"]);
+        git_test_command(&source, &["branch", "-D", "pr-branch"]);
+
+        let mut cfg = test_git_config();
+        cfg.fetch_ttl = Duration::ZERO;
+        cfg.mirror_exclude_refs = vec!["refs/pull/*".into(), "refs/tags/*".into()];
+        let cache = GitCache::new(cfg, Arc::new(Metrics::new()), None);
+        let repo = RepoRef {
+            name: "filtered.git".into(),
+            upstream_url: source.to_str().unwrap().into(),
+            cache_dir: dir.path().join("filtered.git"),
+        };
+
+        // Cold filtered clone preserves upstream HEAD symref while excluding PR refs and tags.
+        let outcome = cache.ensure_fresh(&repo, true, b"", None).await.unwrap();
+        assert!(matches!(outcome, CacheOutcome::Cloned));
+        assert_eq!(
+            git_test_command(&repo.cache_dir, &["symbolic-ref", "HEAD"]).trim(),
+            "refs/heads/trunk"
+        );
+        let refs = git_test_command(&repo.cache_dir, &["for-each-ref", "--format=%(refname)"]);
+        assert!(refs.contains("refs/heads/trunk"), "{refs}");
+        assert!(!refs.contains("refs/pull/"), "{refs}");
+        assert!(!refs.contains("refs/tags/"), "{refs}");
+
+        // Incremental refresh continues excluding new PR refs and tags while picking up new branch commits.
+        git_test_command(&source, &["commit", "-q", "--allow-empty", "-m", "next"]);
+        let next = git_test_command(&source, &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+        git_test_command(&source, &["update-ref", "refs/pull/2/head", &next]);
+        git_test_command(&source, &["tag", "-a", "v2", "-m", "v2", &next]);
+        let outcome = cache.ensure_fresh(&repo, true, b"", None).await.unwrap();
+        assert!(matches!(outcome, CacheOutcome::Fetched));
+        let refs = git_test_command(&repo.cache_dir, &["for-each-ref", "--format=%(refname)"]);
+        assert!(!refs.contains("refs/pull/"), "{refs}");
+        assert!(!refs.contains("refs/tags/"), "{refs}");
+        assert_eq!(
+            git_test_command(&repo.cache_dir, &["rev-parse", "refs/heads/trunk"]).trim(),
+            next
+        );
+
+        // SHA-256 upstream repository clones cleanly via object-format detection.
+        let source256 = dir.path().join("up256");
+        git_test_command(
+            dir.path(),
+            &[
+                "init",
+                "-q",
+                "--object-format=sha256",
+                "-b",
+                "main",
+                "up256",
+            ],
+        );
+        git_test_command(&source256, &["commit", "-q", "--allow-empty", "-m", "s256"]);
+        let repo256 = RepoRef {
+            name: "s256.git".into(),
+            upstream_url: source256.to_str().unwrap().into(),
+            cache_dir: dir.path().join("s256.git"),
+        };
+        cache.ensure_fresh(&repo256, true, b"", None).await.unwrap();
+        assert_eq!(
+            git_test_command(&repo256.cache_dir, &["rev-parse", "--show-object-format"]).trim(),
+            "sha256"
+        );
+
+        // Empty upstream repository (no HEAD symref advertised) clones cleanly.
+        let empty_src = dir.path().join("empty.git");
+        git_test_command(dir.path(), &["init", "-q", "--bare", "empty.git"]);
+        let empty_repo = RepoRef {
+            name: "empty.git".into(),
+            upstream_url: empty_src.to_str().unwrap().into(),
+            cache_dir: dir.path().join("empty-mirror.git"),
+        };
+        cache
+            .ensure_fresh(&empty_repo, true, b"", None)
+            .await
+            .unwrap();
+        assert!(empty_repo.cache_dir.join("HEAD").exists());
+
+        // Failure during init/fetch cleans up the staging directory.
+        let fail_fetch = write_failing_git(
+            dir.path(),
+            "if [ \"$1\" = fetch ]; then echo 'boom' >&2; exit 128; fi\nexec git \"$@\"\n",
+        );
+        let mut fail_cfg = test_git_config();
+        fail_cfg.git_binary = fail_fetch.to_string_lossy().into_owned();
+        fail_cfg.mirror_exclude_refs = vec!["refs/pull/*".into()];
+        let fail_cache = GitCache::new(fail_cfg, Arc::new(Metrics::new()), None);
+        let failed_repo = RepoRef {
+            name: "failed.git".into(),
+            upstream_url: source.to_str().unwrap().into(),
+            cache_dir: dir.path().join("failed.git"),
+        };
+        assert!(
+            fail_cache
+                .ensure_fresh(&failed_repo, true, b"", None)
+                .await
+                .is_err()
+        );
+        assert!(
+            !dir.path()
+                .join(format!("failed.git{}", crate::repo::INCOMING_SUFFIX))
+                .exists()
         );
     }
 

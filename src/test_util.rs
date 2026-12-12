@@ -20,6 +20,7 @@ pub(crate) fn test_git_config() -> GitConfig {
         pack_window_memory: None,
         refresh: None,
         mirror_index: false,
+        mirror_exclude_refs: Vec::new(),
     }
 }
 

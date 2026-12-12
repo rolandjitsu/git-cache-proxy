@@ -2153,6 +2153,115 @@ async fn legacy_and_empty_v2_posts_wait_for_a_held_fetch_lock() {
     refresh.await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn mirror_exclude_refs_skips_pr_refs_in_mirror_while_v2_serves_them_on_demand() {
+    let up = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let upstream_repo = up.path().join("repo.git");
+    git(work.path(), &["init", "-q", "-b", "main"]);
+    std::fs::write(work.path().join("f"), "base\n").unwrap();
+    git(work.path(), &["add", "f"]);
+    git(work.path(), &["commit", "-q", "-m", "base"]);
+    git(work.path(), &["checkout", "-q", "-b", "pr-42"]);
+    std::fs::write(work.path().join("f"), "pr-42\n").unwrap();
+    git(work.path(), &["commit", "-q", "-am", "pr-42"]);
+    let pr_sha = git(work.path(), &["rev-parse", "HEAD"]).trim().to_string();
+    git(work.path(), &["update-ref", "refs/pull/42/head", &pr_sha]);
+    git(work.path(), &["checkout", "-q", "main"]);
+    git(work.path(), &["branch", "-D", "pr-42"]);
+    git(
+        work.path(),
+        &[
+            "clone",
+            "-q",
+            "--mirror",
+            ".",
+            upstream_repo.to_str().unwrap(),
+        ],
+    );
+    git(&upstream_repo, &["config", "http.uploadpack", "true"]);
+    git(
+        &upstream_repo,
+        &["config", "uploadpack.allowAnySHA1InWant", "true"],
+    );
+
+    let http_up = spawn_git_http_upstream(up.path().to_path_buf()).await;
+    let cache_root = tempfile::tempdir().unwrap();
+    let metrics = Arc::new(Metrics::new());
+    let cfg = GitConfig {
+        fetch_ttl: Duration::from_secs(60),
+        mirror_exclude_refs: vec!["refs/pull/*".into()],
+        ..helpers::test_git_config()
+    };
+    let state = AppState {
+        cache: Arc::new(GitCache::new(cfg, metrics.clone(), None)),
+        lfs: Arc::new(Lfs::new(
+            LfsConfig {
+                upstream_base: http_up.base.clone(),
+                cache_root: cache_root.path().to_path_buf(),
+                upstream_auth_header: None,
+            },
+            None,
+        )),
+        upstream_base: http_up.base.clone(),
+        cache_root: cache_root.path().to_path_buf(),
+        auth: Arc::new(Auth::anonymous()),
+        upstream_credential: UpstreamCredential::Static,
+        max_decoded_body: 512 * 1024 * 1024,
+        max_concurrent: 8,
+        metrics: metrics.clone(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.unwrap();
+    });
+    let proxy_url = format!("http://{addr}/repo.git");
+
+    // Clone through the proxy: the local mirror excludes `refs/pull/*`.
+    let client = tempfile::tempdir().unwrap();
+    let (ok, log) = git_try(
+        client.path(),
+        &["-c", "protocol.version=2", "clone", &proxy_url, "dst"],
+    )
+    .await;
+    assert!(ok, "clone failed: {log}");
+    let mirror = cache_root.path().join("repo.git");
+    let mirror_refs = git(&mirror, &["for-each-ref", "--format=%(refname)"]);
+    assert!(mirror_refs.contains("refs/heads/main"), "{mirror_refs}");
+    assert!(!mirror_refs.contains("refs/pull/"), "{mirror_refs}");
+
+    // Protocol v2 `ls-remote` still sees `refs/pull/42/head` live from upstream,
+    // and fetching it pulls the excluded commit on demand via want-by-SHA.
+    let (ok, listed) = git_try(
+        client.path(),
+        &["-c", "protocol.version=2", "ls-remote", &proxy_url],
+    )
+    .await;
+    assert!(ok, "ls-remote failed: {listed}");
+    assert!(listed.contains("refs/pull/42/head"), "{listed}");
+
+    let dst = client.path().join("dst");
+    let (ok, log) = git_try(
+        &dst,
+        &[
+            "-c",
+            "protocol.version=2",
+            "fetch",
+            "origin",
+            "refs/pull/42/head",
+        ],
+    )
+    .await;
+    assert!(ok, "on-demand PR fetch failed: {log}");
+    assert_eq!(git(&dst, &["rev-parse", "FETCH_HEAD"]).trim(), pr_sha);
+    assert_eq!(want_fetch_ok_count(&metrics.gather()), 1);
+
+    server.abort();
+    http_up.server.abort();
+}
+
 // --- Test helpers ---------------------------------------------------------
 
 /// Run a git command in `cwd` with a hermetic identity/config, asserting success.
