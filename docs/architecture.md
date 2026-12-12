@@ -51,7 +51,10 @@ GET  <repo>/info/refs?service=git-upload-pack
   1. resolve <repo> -> upstream URL + local bare mirror dir
   2. protocol v2 (warm mirror): serve local capabilities under a read lease
      (no upstream call, no fetch lock)
-     cold mirror or v0/v1: clone --mirror or fetch --prune (coalesced per repo)
+     protocol v2 (cold mirror, HTTP(S) upstream): probe upstream `info/refs`
+     for existence, auth, and `object-format`, then serve local capabilities
+     without cloning (so `git ls-remote` on an uncached repo never clones)
+     cold non-HTTP/non-v2 or v0/v1: clone --mirror or fetch --prune
   3. serve `git upload-pack --advertise-refs` from the mirror
 POST <repo>/git-upload-pack
   - protocol v2 `command=ls-refs` (HTTP(S) upstream):
@@ -61,9 +64,10 @@ POST <repo>/git-upload-pack
   - protocol v2 `command=fetch`:
       -> if all wanted OIDs are local: stream `git upload-pack --stateless-rpc`
          under a read lease without taking the fetch lock
-      -> on a miss: fetch only the missing OIDs under the fetch lock (falling
-         back to a mirror fetch if the miss exceeds `--max-wants` or upstream
-         refuses bare-SHA wants), then stream from the mirror
+      -> on a cold mirror: clone --mirror under the fetch lock, then stream
+      -> on a warm miss: fetch only the missing OIDs under the fetch lock
+         (falling back to a mirror fetch if the miss exceeds `--max-wants` or
+         upstream refuses bare-SHA wants), then stream from the mirror
   - protocol v0/v1:
       -> backfill any missing `want`-by-SHA under the fetch lock, then stream
          `git upload-pack --stateless-rpc` from the mirror

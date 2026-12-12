@@ -1941,6 +1941,7 @@ async fn v2_ls_refs_ttl_cache_coalesces_repeated_static_queries() {
         fetch_ttl: Duration::from_secs(60),
         ..helpers::test_git_config()
     };
+    let metrics_ref = metrics.clone();
     let state = AppState {
         cache: Arc::new(GitCache::new(cfg, metrics.clone(), None)),
         lfs: Arc::new(Lfs::new(
@@ -1966,9 +1967,9 @@ async fn v2_ls_refs_ttl_cache_coalesces_repeated_static_queries() {
     });
 
     let url = format!("http://{addr}/repo.git");
-    // Two identical v2 `ls-remote` calls within the 60s TTL: first warms mirror
-    // + queries upstream `ls-refs`, second hits the `ls-refs` TTL cache.
-    for _ in 0..2 {
+    // Three identical v2 `ls-remote` calls on a COLD repo within the 60s TTL:
+    // none of them trigger `clone --mirror`, and only 1 upstream `ls-refs` runs.
+    for _ in 0..3 {
         let out = git(
             work.path(),
             &[
@@ -1981,24 +1982,41 @@ async fn v2_ls_refs_ttl_cache_coalesces_repeated_static_queries() {
         );
         assert!(out.contains(&head), "{out}");
     }
-    // Cold clone did 1 upstream ls-refs (from `git clone --mirror`), plus 1
-    // proxied ls-refs on the first `ls-remote`, and 0 on the second.
-    let hits_after_second = http_up.ls_refs_hits.load(Ordering::SeqCst);
-    let out = git(
-        work.path(),
+    assert!(
+        !cache_root.path().join("repo.git").exists(),
+        "cold v2 ls-remote must not clone the mirror"
+    );
+    assert_eq!(
+        http_up.ls_refs_hits.load(Ordering::SeqCst),
+        1,
+        "repeat v2 ls-refs within fetch_ttl must hit the cache"
+    );
+
+    // A subsequent `git clone` triggers the deferred `clone --mirror` on
+    // `POST command=fetch` and records `outcome="cloned"`.
+    let dest = tempfile::tempdir().unwrap();
+    let checkout = dest.path().join("checkout");
+    let (ok, log) = git_try(
+        dest.path(),
         &[
             "-c",
             "protocol.version=2",
-            "ls-remote",
+            "clone",
+            "-q",
             url.as_str(),
-            "main",
+            checkout.to_str().unwrap(),
         ],
-    );
-    assert!(out.contains(&head), "{out}");
-    assert_eq!(
-        http_up.ls_refs_hits.load(Ordering::SeqCst),
-        hits_after_second,
-        "repeat v2 ls-refs within fetch_ttl must hit the cache"
+    )
+    .await;
+    assert!(ok, "deferred cold clone failed: {log}");
+    assert!(cache_root.path().join("repo.git").join("HEAD").exists());
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]).trim(), head);
+    assert!(
+        metrics_ref
+            .gather()
+            .contains(r#"gitcacheproxy_cache_outcome_total{outcome="cloned"} 1"#),
+        "{}",
+        metrics_ref.gather()
     );
 
     server.abort();
