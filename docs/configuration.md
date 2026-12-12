@@ -33,6 +33,7 @@ Every flag has an environment-variable equivalent.
 | `--big-file-threshold`   | `GITCACHEPROXY_BIG_FILE_THRESHOLD`   | `8m`                         | Stream blobs larger than this to disk during upstream clone/fetch instead of holding them in memory, bounding `index-pack` RSS so one very large repo can't OOM the proxy |
 | `--pack-threads`         | `GITCACHEPROXY_PACK_THREADS`         | -                            | git `pack.threads` when serving: delta-search threads per `pack-objects` (unset = one per CPU) |
 | `--pack-window-memory`   | `GITCACHEPROXY_PACK_WINDOW_MEMORY`   | -                            | git `pack.windowMemory` when serving: delta window memory per `pack-objects` thread, e.g. `64m` (unset = unlimited) |
+| `--mirror-index`         | `GITCACHEPROXY_MIRROR_INDEX`         | `false`                      | Build `commit-graph` and scoped MIDX reachability bitmaps (`refs/heads`, `refs/tags`) in the background after clones and full-ref fetches |
 | `--log`                  | `GITCACHEPROXY_LOG`                  | `info`                       | Log filter directive (e.g. `info`, `git_cache_proxy=debug,tower=warn`). Overridden by `RUST_LOG` |
 | `--log-format`           | `GITCACHEPROXY_LOG_FORMAT`           | `text`                       | Log output format: `text` or `json`                                            |
 

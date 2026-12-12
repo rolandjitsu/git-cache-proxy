@@ -71,6 +71,7 @@ async fn main() -> Result<()> {
         pack_threads: cfg.pack_threads,
         pack_window_memory: cfg.pack_window_memory.clone(),
         refresh: cfg.refresh_config(),
+        mirror_index: cfg.mirror_index,
     };
 
     let metrics = Arc::new(metrics::Metrics::new());
@@ -169,6 +170,7 @@ async fn main() -> Result<()> {
     );
 
     let refresher = cache.start_refresh();
+    let indexer = cache.start_mirror_indexer();
 
     let shutdown_cache = cache.clone();
     axum::serve(listener, server::router(state))
@@ -182,6 +184,9 @@ async fn main() -> Result<()> {
     cache.wait_for_shutdown().await;
     if let Some(handle) = refresher {
         handle.await.context("join refresh task")?;
+    }
+    if let Some(handle) = indexer {
+        handle.await.context("join mirror indexer task")?;
     }
 
     // The server has drained; stop the evictor and wait for it to finish any

@@ -20,6 +20,8 @@
 | `upstream_duration_seconds` | histogram | `op`, `repo`           | Wall-clock duration of successful upstream clones/fetches                     |
 | `serve_duration_seconds`    | histogram | `kind`, `repo`         | Time to serve a client, measured to the end of the response                   |
 | `upload_pack_pack_start_seconds` | histogram | `repo`            | Time from `upload-pack` start to the first packfile byte                      |
+| `mirror_index_total`        | counter   | `result`               | Background mirror indexing runs, by result                                    |
+| `mirror_index_duration_seconds` | histogram | `repo`             | Wall-clock duration of successful background mirror indexing runs             |
 
 Label values:
 
@@ -41,6 +43,8 @@ Label values:
   (not attempted: backoff, auth block, fetch TTL, inactive or missing mirror,
   or the round deadline). Shutdown is not counted. Refresh fetches also appear
   in `upstream_ops_total{op="fetch"}`.
+  On `mirror_index_total`: `ok`, `error`, or `preempted` (an eviction cancelled
+  the indexing pass). Shutdown is not counted.
 - `op`: `clone` (first mirror of a repo), `fetch` (refresh of an existing
   mirror), `want_fetch` (on-demand fetch of a bare SHA the mirror lacks, e.g. a
   PR merge commit).

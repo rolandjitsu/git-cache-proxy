@@ -100,6 +100,9 @@ config:
   # Cap on a decoded upload-pack request body, in MiB (bounds memory, defuses a
   # gzip bomb). Caps only the negotiation request, never the streamed packfile.
   maxDecodedBodyMb: 512
+  # Build commit-graph and scoped MIDX bitmaps (refs/heads, refs/tags) in the
+  # background after clones and full-ref fetches. Off by default.
+  mirrorIndex: false
   # Log filter directive, e.g. `info` or `git_cache_proxy=debug,tower=warn`.
   logLevel: info
   # Log output: `text` (human) or `json` (for log shippers).

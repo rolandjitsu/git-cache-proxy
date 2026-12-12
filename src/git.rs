@@ -20,7 +20,7 @@
 //! captured. Such wants are fetched from upstream on demand and pinned under
 //! `PROXY_WANTS_NS` so the mirror can serve them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -38,13 +38,13 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::redirect::Policy as RedirectPolicy;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::process::{Child, ChildStdout, Command};
-use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, Semaphore, oneshot, watch};
+use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, RwLock, Semaphore, oneshot, watch};
 use tokio::time::Instant;
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::metrics::{Metrics, RefreshResult, ServeKind, Status, UpstreamOp};
+use crate::metrics::{Metrics, MirrorIndexResult, RefreshResult, ServeKind, Status, UpstreamOp};
 use crate::repo::RepoRef;
 
 mod error;
@@ -243,6 +243,9 @@ pub struct GitConfig {
     pub pack_window_memory: Option<String>,
     /// Background refresh of recently used mirrors (`None` = disabled).
     pub refresh: Option<RefreshConfig>,
+    /// Build `commit-graph` and scoped MIDX bitmaps in the background after
+    /// clones and full-ref fetches.
+    pub mirror_index: bool,
 }
 
 /// Settings for [`GitCache::start_refresh`]. Callers validate them with
@@ -269,6 +272,12 @@ struct RepoSlot {
     /// background refresh can yield instead of fetching data about to be deleted.
     evict_requests: watch::Sender<u64>,
     readers: Arc<RwLock<()>>,
+}
+
+#[derive(Default)]
+struct IndexQueue {
+    pending: VecDeque<RepoRef>,
+    queued: HashSet<String>,
 }
 
 /// Keeps a mirror directory pinned in place while a request serves from it.
@@ -321,6 +330,8 @@ pub struct GitCache {
     v2_caps: Arc<Mutex<HashMap<ObjectFormat, Bytes>>>,
     /// Pass `-c pack.allowPackReuse=multi` to `git upload-pack` (Git >= 2.44).
     multi_pack_reuse: bool,
+    /// Deduplicated queue of mirrors waiting for background indexing.
+    index_queue: Arc<(std::sync::Mutex<IndexQueue>, Notify)>,
 }
 
 impl GitCache {
@@ -359,6 +370,7 @@ impl GitCache {
             ls_refs_cache: Arc::new(std::sync::Mutex::new(LsRefsCache::new())),
             v2_caps: Arc::new(Mutex::new(HashMap::new())),
             multi_pack_reuse: false,
+            index_queue: Arc::new((std::sync::Mutex::new(IndexQueue::default()), Notify::new())),
         }
     }
 
@@ -429,6 +441,132 @@ impl GitCache {
         {
             state.used = Some((repo.clone(), finished));
         }
+    }
+
+    /// Start the background mirror indexing worker. When `mirror_index` is false,
+    /// returns `None` and creates no task.
+    pub fn start_mirror_indexer(&self) -> Option<tokio::task::JoinHandle<()>> {
+        if !self.cfg.mirror_index {
+            return None;
+        }
+        let cache = self.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                if cache.shutdown.is_cancelled() {
+                    break;
+                }
+                let next = {
+                    let mut queue = cache.index_queue.0.lock().unwrap();
+                    let item = queue.pending.pop_front();
+                    if let Some(repo) = &item {
+                        queue.queued.remove(&repo.name);
+                    }
+                    item
+                };
+                match next {
+                    Some(repo) => cache.index_mirror(&repo).await,
+                    None => {
+                        tokio::select! {
+                            biased;
+                            _ = cache.shutdown.cancelled() => break,
+                            _ = cache.index_queue.1.notified() => {}
+                        }
+                    }
+                }
+            }
+        }))
+    }
+
+    fn enqueue_mirror_index(&self, repo: &RepoRef) {
+        if !self.cfg.mirror_index || self.shutdown.is_cancelled() {
+            return;
+        }
+        let mut queue = self.index_queue.0.lock().unwrap();
+        if queue.queued.insert(repo.name.clone()) {
+            queue.pending.push_back(repo.clone());
+            self.index_queue.1.notify_one();
+        }
+    }
+
+    /// Build `commit-graph` and a scoped MIDX reachability bitmap (`refs/heads`,
+    /// `refs/tags`) under a shared read lease so client requests never block on
+    /// indexing, while eviction or shutdown cancels and reaps the child.
+    pub(crate) async fn index_mirror(&self, repo: &RepoRef) {
+        let slot = self.slot(&repo.name).await;
+        let mut evict_requested = slot.evict_requests.subscribe();
+        let Ok(_lease) = self.read_lease(&slot).await else {
+            return;
+        };
+        if !repo.cache_dir.join("HEAD").exists() {
+            return;
+        }
+        let started = Instant::now();
+        let cancel = self.shutdown.child_token();
+        let preempt = CancellationToken::new();
+        let work = self.run_mirror_index_commands(repo, &cancel);
+        tokio::pin!(work);
+        let result = tokio::select! {
+            result = &mut work => result,
+            _ = evict_requested.changed() => {
+                preempt.cancel();
+                cancel.cancel();
+                work.await
+            }
+        };
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        if preempt.is_cancelled() {
+            self.metrics
+                .record_mirror_index(MirrorIndexResult::Preempted);
+            tracing::debug!(repo = %repo.name, "mirror indexing preempted by eviction");
+            return;
+        }
+        match result {
+            Ok(()) => {
+                self.mark_changed(repo);
+                let elapsed = started.elapsed();
+                self.metrics.record_mirror_index(MirrorIndexResult::Ok);
+                self.metrics
+                    .observe_mirror_index(&repo.name, elapsed.as_secs_f64());
+                let (repo, elapsed_ms) = (repo.name.as_str(), elapsed.as_millis() as u64);
+                tracing::debug!(repo, elapsed_ms, "mirror indexing completed");
+            }
+            Err(e) => {
+                self.metrics.record_mirror_index(MirrorIndexResult::Error);
+                let (repo, error) = (repo.name.as_str(), format!("{e:#}"));
+                tracing::warn!(repo, error, "mirror indexing failed");
+            }
+        }
+    }
+
+    async fn run_mirror_index_commands(
+        &self,
+        repo: &RepoRef,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let mut cg = Command::new(&self.cfg.git_binary);
+        cg.current_dir(&repo.cache_dir).args([
+            "commit-graph",
+            "write",
+            "--reachable",
+            "--changed-paths",
+        ]);
+        run_local_ok(cg, "commit-graph write", cancel).await?;
+        if has_pack_files(&repo.cache_dir).await {
+            let mut midx = Command::new(&self.cfg.git_binary);
+            midx.current_dir(&repo.cache_dir).args([
+                "-c",
+                "pack.preferBitmapTips=refs/heads",
+                "-c",
+                "pack.preferBitmapTips=refs/tags",
+                "multi-pack-index",
+                "write",
+                "--bitmap",
+            ]);
+            run_local_ok(midx, "multi-pack-index write", cancel).await?;
+        }
+        Ok(())
     }
 
     /// Start optional refresh work from `GitConfig::refresh`. Disabled refresh
@@ -636,6 +774,7 @@ impl GitCache {
             return Ok(false);
         };
         let Ok(readers_guard) = slot.readers.try_write() else {
+            slot.evict_requests.send_modify(|n| *n = n.wrapping_add(1));
             return Ok(false);
         };
         let trash = Self::rename_for_eviction(name, cache_dir).await?;
@@ -1325,6 +1464,7 @@ impl GitCache {
             .observe_upstream(UpstreamOp::Clone, &repo.name, elapsed);
         self.mark_changed(repo);
         self.record_fetch_success(repo, cred).await;
+        self.enqueue_mirror_index(repo);
         Ok(())
     }
 
@@ -1382,6 +1522,7 @@ impl GitCache {
             started.elapsed().as_secs_f64(),
         );
         self.record_fetch_success(repo, cred).await;
+        self.enqueue_mirror_index(repo);
         Ok(())
     }
 
@@ -1805,6 +1946,27 @@ async fn run_upstream(
         .into());
     }
     unreachable!("final attempt returns an error or succeeds")
+}
+
+async fn run_local_ok(cmd: Command, op: &str, cancel: &CancellationToken) -> Result<()> {
+    let out = local_output(cmd, None, cancel).await?;
+    if !out.status.success() {
+        let stderr = redact_stderr(&out.stderr, None);
+        bail!("{op} failed ({}): {stderr}", out.status);
+    }
+    Ok(())
+}
+
+async fn has_pack_files(cache_dir: &Path) -> bool {
+    let Ok(mut entries) = tokio::fs::read_dir(cache_dir.join("objects/pack")).await else {
+        return false;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry.path().extension().is_some_and(|ext| ext == "pack") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Run a local git helper in its own process group so cancellation kills and
@@ -6800,6 +6962,180 @@ mod tests {
         assert!(!detect_multi_pack_reuse(old_git.to_str().unwrap()).await);
         let missing = dir.path().join("no-such-git");
         assert!(!detect_multi_pack_reuse(missing.to_str().unwrap()).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mirror_indexer_writes_commit_graph_and_scoped_midx_bitmap() {
+        let (_dir, repo, _oids) = wanted_oids_fixture();
+
+        // Disabled by default: creates no worker task.
+        let disabled = GitCache::new(test_git_config(), Arc::new(Metrics::new()), None);
+        assert!(disabled.start_mirror_indexer().is_none());
+
+        // Enabled: clone triggers indexing via the deduplicated background queue.
+        let mut cfg = test_git_config();
+        cfg.mirror_index = true;
+        let cache = GitCache::new(cfg, Arc::new(Metrics::new()), None);
+        // Fetch once into the bare mirror (loose objects only -> skips MIDX bitmap).
+        std::fs::write(repo.cache_dir.join("objects/pack/README"), b"x").unwrap();
+        cache.ensure_fresh(&repo, true, b"", None).await.unwrap();
+        // Duplicate enqueues collapse into a single pending item before worker starts.
+        cache.enqueue_mirror_index(&repo);
+        let worker = cache.start_mirror_indexer().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !cache
+                .metrics
+                .gather()
+                .contains(r#"gitcacheproxy_mirror_index_total{result="ok"} 1"#)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(repo.cache_dir.join("objects/info/commit-graph").exists());
+        assert!(
+            !repo
+                .cache_dir
+                .join("objects/pack/multi-pack-index")
+                .exists()
+        );
+
+        // Repack so a `.pack` exists, then index again -> writes MIDX + `.bitmap`.
+        git_test_command(&repo.cache_dir, &["repack", "-adq"]);
+        cache.enqueue_mirror_index(&repo);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !cache
+                .metrics
+                .gather()
+                .contains(r#"gitcacheproxy_mirror_index_total{result="ok"} 2"#)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            repo.cache_dir
+                .join("objects/pack/multi-pack-index")
+                .exists()
+        );
+        let pack_entries: Vec<_> = std::fs::read_dir(repo.cache_dir.join("objects/pack"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            pack_entries.iter().any(|name| name.ends_with(".bitmap")),
+            "{pack_entries:?}"
+        );
+        assert!(
+            cache.metrics.gather().contains(
+                r#"gitcacheproxy_mirror_index_duration_seconds_count{repo="repo.git"} 2"#
+            )
+        );
+
+        // Missing objects/pack dir returns false cleanly.
+        assert!(!has_pack_files(_dir.path()).await);
+
+        // Missing HEAD (evicted before start) is a quiet no-op.
+        let gone = RepoRef {
+            name: "gone.git".into(),
+            upstream_url: repo.upstream_url.clone(),
+            cache_dir: _dir.path().join("gone.git"),
+        };
+        cache.index_mirror(&gone).await;
+
+        // Shutdown stops an idle worker cleanly without recording extra metrics.
+        cache.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        // Shutdown skips read_lease and enqueue without recording.
+        cache.enqueue_mirror_index(&repo);
+        cache.index_mirror(&repo).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mirror_indexer_handles_errors_eviction_preemption_and_shutdown() {
+        let (dir, repo, _oids) = wanted_oids_fixture();
+
+        // Failing git command records `error` without panicking.
+        let fail_git = write_failing_git(dir.path(), "echo 'boom' >&2\nexit 9\n");
+        let mut fail_cfg = test_git_config();
+        fail_cfg.git_binary = fail_git.to_string_lossy().into_owned();
+        fail_cfg.mirror_index = true;
+        let fail_cache = GitCache::new(fail_cfg, Arc::new(Metrics::new()), None);
+        fail_cache.index_mirror(&repo).await;
+        assert!(
+            fail_cache
+                .metrics
+                .gather()
+                .contains(r#"gitcacheproxy_mirror_index_total{result="error"} 1"#)
+        );
+
+        // Eviction preempts a stalled indexing command via `try_evict` -> `evict_requests`.
+        let marker = dir.path().join("index-started");
+        let slow_git = write_failing_git(
+            dir.path(),
+            &format!("touch '{}'\nexec sleep 30\n", marker.display()),
+        );
+        let mut slow_cfg = test_git_config();
+        slow_cfg.git_binary = slow_git.to_string_lossy().into_owned();
+        slow_cfg.mirror_index = true;
+        let slow_cache = GitCache::new(slow_cfg, Arc::new(Metrics::new()), None);
+        let task = {
+            let cache = slow_cache.clone();
+            let repo = repo.clone();
+            tokio::spawn(async move { cache.index_mirror(&repo).await })
+        };
+        wait_for_marker(&marker).await.unwrap();
+        // First `try_evict` sees the active read lease, signals `evict_requests`, and returns false.
+        assert!(
+            !slow_cache
+                .try_evict(&repo.name, &repo.cache_dir)
+                .await
+                .unwrap()
+        );
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            slow_cache
+                .metrics
+                .gather()
+                .contains(r#"gitcacheproxy_mirror_index_total{result="preempted"} 1"#)
+        );
+
+        // Shutdown cancels an in-flight indexing worker cleanly without counting.
+        let _ = std::fs::remove_file(&marker);
+        let shutdown_cache = GitCache::new(
+            GitConfig {
+                git_binary: slow_git.to_string_lossy().into_owned(),
+                mirror_index: true,
+                ..test_git_config()
+            },
+            Arc::new(Metrics::new()),
+            None,
+        );
+        shutdown_cache.enqueue_mirror_index(&repo);
+        let worker = shutdown_cache.start_mirror_indexer().unwrap();
+        wait_for_marker(&marker).await.unwrap();
+        shutdown_cache.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !shutdown_cache
+                .metrics
+                .gather()
+                .contains("gitcacheproxy_mirror_index_total")
+        );
     }
 
     async fn wait_for_marker(path: &Path) -> Result<()> {

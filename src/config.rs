@@ -322,6 +322,13 @@ pub struct Config {
     #[arg(long, env = "GITCACHEPROXY_PACK_WINDOW_MEMORY")]
     pub pack_window_memory: Option<String>,
 
+    /// Build `commit-graph` and scoped multi-pack-index reachability bitmaps
+    /// (`refs/heads` and `refs/tags`) in the background after clones and
+    /// full-ref fetches. Off by default because indexing large mirrors adds
+    /// background CPU/IO work.
+    #[arg(long, env = "GITCACHEPROXY_MIRROR_INDEX")]
+    pub mirror_index: bool,
+
     /// Log filter directive (e.g. `info`, `git_cache_proxy=debug,tower=warn`).
     /// Overridden by the `RUST_LOG` environment variable when set.
     #[arg(long, env = "GITCACHEPROXY_LOG", default_value = "info")]

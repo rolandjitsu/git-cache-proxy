@@ -118,6 +118,7 @@ pointing at the Service.
 | `config.refreshActiveWindowSeconds` | `604800` | Refresh only mirrors requested within this window (at least `1`) |
 | `config.maxConcurrentRefreshes` | `4` | Max background fetches in flight (at least `1`) |
 | `config.fetchTtlSeconds` | `10` | Skip upstream fetch if refreshed within this window (`0` = always) |
+| `config.mirrorIndex` | `false` | Build `commit-graph` and scoped MIDX bitmaps (`refs/heads`, `refs/tags`) in the background after clones and fetches |
 | `config.cacheMaxMb` | `0` | Cap on on-disk cache, MiB; evicts LRU idle mirrors (`0` = unlimited) |
 | `config.maxConcurrentRequests` | `64` | Max concurrent in-flight requests (`0` = unlimited) |
 | `config.maxDecodedBodyMb` | `512` | Cap on a decoded upload-pack request body, MiB |
