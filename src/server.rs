@@ -23,8 +23,8 @@ use tower::limit::GlobalConcurrencyLimitLayer;
 use crate::auth;
 use crate::config::UpstreamCredential;
 use crate::git::{
-    GitCache, LsRefsOutcome, PrepareMode, is_auth_failure, is_protocol_v2, parse_ls_refs,
-    upstream_failure_logged,
+    CacheOutcome, GitCache, LsRefsOutcome, PrepareMode, is_auth_failure, is_protocol_v2,
+    parse_ls_refs, upstream_failure_logged,
 };
 use crate::lfs::{Lfs, Outcome};
 use crate::metrics::{LfsResult, Metrics, RequestKind, Status};
@@ -492,7 +492,48 @@ async fn info_refs(
     // where the clone/fetch/TTL decision is made, so it is the per-operation
     // local-vs-upstream signal (upload-pack runs with `want_fetch=false` and is
     // almost always `Cached`, which would skew the ratio).
-    let mode = if is_protocol_v2(git_protocol) {
+    let v2 = is_protocol_v2(git_protocol);
+    // For a cold mirror on an HTTP(S) v2 upstream, answer capabilities via a
+    // metadata-only upstream probe so `git ls-remote` on an uncached repo does
+    // not trigger a full `clone --mirror`.
+    if v2 {
+        match st
+            .cache
+            .try_cold_v2_info_refs(&repo, &st.cache_root, cred)
+            .await
+        {
+            Ok(Some(body)) => {
+                st.metrics
+                    .record_request(RequestKind::InfoRefs, Status::Ok, name);
+                return Response::builder()
+                    .header(
+                        header::CONTENT_TYPE,
+                        "application/x-git-upload-pack-advertisement",
+                    )
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .body(Body::from(body))
+                    .expect("valid response");
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if st.upstream_credential == UpstreamCredential::Client && is_auth_failure(&e) {
+                    st.auth.invalidate(headers, name);
+                    st.metrics
+                        .record_request(RequestKind::InfoRefs, Status::Unauthorized, "-");
+                    return unauthorized(&st.auth, "upstream rejected the credential");
+                }
+                st.metrics
+                    .record_request(RequestKind::InfoRefs, Status::UpstreamError, "-");
+                if !upstream_failure_logged(&e) {
+                    let (repo, error) = (name, format!("{e:#}"));
+                    tracing::warn!(repo, error, "cold v2 info/refs failed");
+                }
+                return err(StatusCode::BAD_GATEWAY, "upstream fetch failed");
+            }
+        }
+    }
+
+    let mode = if v2 {
         PrepareMode::InfoRefsV2Capabilities
     } else {
         PrepareMode::InfoRefsRefresh
@@ -609,7 +650,12 @@ async fn upload_pack(
     // before serving; for v2 fetches whose wants are already local, this takes
     // only a read lease without waiting on `fetch_lock`.
     let lease = match st.cache.ensure_fresh_leased(&repo, mode, &body, cred).await {
-        Ok((_, lease)) => lease,
+        Ok((outcome, lease)) => {
+            if matches!(outcome, CacheOutcome::Cloned) {
+                st.metrics.record_cache_outcome(outcome);
+            }
+            lease
+        }
         Err(e) => {
             if st.upstream_credential == UpstreamCredential::Client && is_auth_failure(&e) {
                 st.auth.invalidate(headers, name);

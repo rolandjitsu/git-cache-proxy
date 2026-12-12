@@ -44,6 +44,11 @@ pub const EVICTING_SUFFIX: &str = ".__evicting__";
 /// like the suffixes above so a client repo path can never resolve into the LFS store.
 pub const LFS_OBJECTS_DIR: &str = ".__lfs__";
 
+/// Reserved top-level directory under the cache root holding empty bare template
+/// repos used to advertise local protocol v2 capabilities for cold repos without
+/// cloning first.
+pub const CAPABILITIES_DIR: &str = ".__caps__";
+
 /// The path marker that identifies a git-LFS endpoint, `<repo>/info/lfs/objects/...`.
 const LFS_MARKER: &str = "/info/lfs/objects/";
 
@@ -108,6 +113,7 @@ pub fn validate(name: &str) -> Result<()> {
     if name.contains(INCOMING_SUFFIX)
         || name.contains(EVICTING_SUFFIX)
         || name.contains(LFS_OBJECTS_DIR)
+        || name.contains(CAPABILITIES_DIR)
     {
         bail!("invalid repo path (reserved suffix) in {name:?}");
     }
@@ -171,6 +177,8 @@ mod tests {
         assert!(resolve(&format!("a/b{EVICTING_SUFFIX}"), "https://up", root).is_err());
         assert!(resolve(LFS_OBJECTS_DIR, "https://up", root).is_err());
         assert!(resolve(&format!("{LFS_OBJECTS_DIR}/ab/cd"), "https://up", root).is_err());
+        assert!(resolve(CAPABILITIES_DIR, "https://up", root).is_err());
+        assert!(resolve(&format!("{CAPABILITIES_DIR}/sha1"), "https://up", root).is_err());
     }
 
     #[test]

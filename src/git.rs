@@ -73,9 +73,25 @@ const UPLOAD_PACK_RESPONSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60)
 
 const UPLOAD_PACK_REQUEST_CT: &str = "application/x-git-upload-pack-request";
 const UPLOAD_PACK_RESULT_CT: &str = "application/x-git-upload-pack-result";
+const UPLOAD_PACK_ADVERTISEMENT_CT: &str = "application/x-git-upload-pack-advertisement";
 const MAX_LS_REFS_CACHE_ENTRIES: usize = 256;
 const MAX_LS_REFS_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_LS_REFS_CACHE_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ObjectFormat {
+    Sha1,
+    Sha256,
+}
+
+impl ObjectFormat {
+    fn dir_name(self) -> &'static str {
+        match self {
+            Self::Sha1 => "sha1",
+            Self::Sha256 => "sha256",
+        }
+    }
+}
 
 /// How [`GitCache::ensure_fresh_leased`] should prepare the mirror for a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,6 +316,9 @@ pub struct GitCache {
     http: reqwest::Client,
     /// Bounded TTL cache + in-flight coalescer for `static`-mode v2 `ls-refs`.
     ls_refs_cache: Arc<std::sync::Mutex<LsRefsCache>>,
+    /// Cached local `git upload-pack --advertise-refs` capabilities per object
+    /// format, used to answer cold v2 `GET /info/refs` without cloning first.
+    v2_caps: Arc<Mutex<HashMap<ObjectFormat, Bytes>>>,
 }
 
 impl GitCache {
@@ -336,6 +355,7 @@ impl GitCache {
             upload_packs,
             http,
             ls_refs_cache: Arc::new(std::sync::Mutex::new(LsRefsCache::new())),
+            v2_caps: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -694,6 +714,150 @@ impl GitCache {
             self.record_client_use(repo, Instant::now()).await;
         }
         Ok(result)
+    }
+
+    /// Try to answer a protocol v2 `GET /info/refs` for a **cold** (uncached)
+    /// HTTP(S) mirror without running `clone --mirror` first. Probes upstream
+    /// `GET /info/refs` to verify repo existence, credentials, v2 support, and
+    /// `object-format`, then returns our local `git upload-pack` capabilities.
+    /// Returns `Ok(None)` when the mirror is already warm or upstream cannot be
+    /// probed over v2 HTTP(S) (caller falls back to the normal mirror path).
+    pub(crate) async fn try_cold_v2_info_refs(
+        &self,
+        repo: &RepoRef,
+        cache_root: &Path,
+        cred: Option<&str>,
+    ) -> Result<Option<Bytes>> {
+        if repo.cache_dir.join("HEAD").exists() {
+            return Ok(None);
+        }
+        if !repo.upstream_url.starts_with("http://") && !repo.upstream_url.starts_with("https://") {
+            return Ok(None);
+        }
+        let Some(format) = self.probe_upstream_v2_info_refs(repo, cred).await? else {
+            return Ok(None);
+        };
+        let started = Instant::now();
+        let body = self.local_v2_capabilities(cache_root, format).await?;
+        self.metrics.observe_serve(
+            ServeKind::InfoRefs,
+            &repo.name,
+            started.elapsed().as_secs_f64(),
+        );
+        Ok(Some(body))
+    }
+
+    async fn probe_upstream_v2_info_refs(
+        &self,
+        repo: &RepoRef,
+        cred: Option<&str>,
+    ) -> Result<Option<ObjectFormat>> {
+        if self.shutdown.is_cancelled() {
+            return Err(UpstreamStopped::Cancelled.into());
+        }
+        let url = format!("{}/info/refs?service=git-upload-pack", repo.upstream_url);
+        let mut req = self.http.get(&url).header("Git-Protocol", "version=2");
+        if let Some(line) = cred.or(self.cfg.upstream_auth_header.as_deref())
+            && let Some((name, value)) = crate::lfs::parse_header_line(line)
+        {
+            req = req.header(name, value);
+        }
+        let op = async {
+            let resp = req.send().await.context("send upstream v2 info/refs")?;
+            let status = resp.status();
+            if matches!(
+                status,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+            ) {
+                return Err(anyhow::Error::new(UpstreamAuthFailed));
+            }
+            if status.is_redirection()
+                || matches!(
+                    status,
+                    StatusCode::BAD_REQUEST | StatusCode::METHOD_NOT_ALLOWED
+                )
+            {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                bail!(
+                    "upstream info/refs for {} returned HTTP {status}",
+                    repo.name
+                );
+            }
+            let content_type_ok = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| {
+                    ct.split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .eq_ignore_ascii_case(UPLOAD_PACK_ADVERTISEMENT_CT)
+                });
+            if !content_type_ok {
+                return Ok(None);
+            }
+            let bytes = resp.bytes().await.context("read upstream info/refs body")?;
+            Ok(parse_v2_info_refs_object_format(&bytes))
+        };
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => Err(UpstreamStopped::Cancelled.into()),
+            _ = tokio::time::sleep(self.upstream_timeout) => Err(UpstreamStopped::TimedOut.into()),
+            result = op => result,
+        }
+    }
+
+    async fn local_v2_capabilities(
+        &self,
+        cache_root: &Path,
+        format: ObjectFormat,
+    ) -> Result<Bytes> {
+        let mut caps = self.v2_caps.lock().await;
+        if let Some(body) = caps.get(&format) {
+            return Ok(body.clone());
+        }
+        let template_dir = cache_root
+            .join(crate::repo::CAPABILITIES_DIR)
+            .join(format.dir_name());
+        if !template_dir.join("HEAD").exists() {
+            tokio::fs::create_dir_all(&template_dir)
+                .await
+                .context("create v2 capability template dir")?;
+            let mut init = Command::new(&self.cfg.git_binary);
+            init.arg("init").arg("--bare").arg("--quiet");
+            if matches!(format, ObjectFormat::Sha256) {
+                init.arg("--object-format=sha256");
+            }
+            init.arg(&template_dir);
+            let out = local_output(init, None, &self.shutdown).await?;
+            if !out.status.success() {
+                bail!(
+                    "init v2 capability template failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+        let mut cmd = self.local_cmd(Some("version=2"));
+        cmd.arg("upload-pack")
+            .arg("--stateless-rpc")
+            .arg("--advertise-refs")
+            .arg(&template_dir);
+        let out = local_output(cmd, None, &self.shutdown).await?;
+        if !out.status.success() {
+            bail!(
+                "advertise-refs on template failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let mut body = pkt_line("# service=git-upload-pack\n");
+        body.extend_from_slice(b"0000");
+        body.extend_from_slice(&out.stdout);
+        let body = Bytes::from(body);
+        caps.insert(format, body.clone());
+        Ok(body)
     }
 
     /// Proxy a validated protocol v2 `command=ls-refs` metadata query directly
@@ -2172,6 +2336,59 @@ pub(crate) fn parse_ls_refs(body: &[u8]) -> Option<LsRefsRequest> {
     canonical_body.extend_from_slice(b"0000");
 
     Some(LsRefsRequest { canonical_body })
+}
+
+/// Parse an upstream smart-HTTP protocol v2 `GET /info/refs?service=git-upload-pack`
+/// advertisement, returning its `ObjectFormat` (`Sha1` by default when omitted).
+/// Accepts both the optional `# service=git-upload-pack` + flush-pkt header
+/// (sent by hosts like GitHub) and a direct `version 2` block (sent by
+/// `git http-backend`). Returns `None` for v0/v1 or malformed framing.
+fn parse_v2_info_refs_object_format(body: &[u8]) -> Option<ObjectFormat> {
+    let mut pos = 0;
+    let first_len = parse_pkt_len(body, pos)?;
+    if first_len < 4 || pos + first_len > body.len() {
+        return None;
+    }
+    let first = strip_trailing_lf(&body[pos + 4..pos + first_len]);
+    if first == b"# service=git-upload-pack" {
+        pos += first_len;
+        if parse_pkt_len(body, pos)? != 0 {
+            return None;
+        }
+        pos += 4;
+        let ver_len = parse_pkt_len(body, pos)?;
+        if ver_len < 4 || pos + ver_len > body.len() {
+            return None;
+        }
+        if strip_trailing_lf(&body[pos + 4..pos + ver_len]) != b"version 2" {
+            return None;
+        }
+        pos += ver_len;
+    } else if first == b"version 2" {
+        pos += first_len;
+    } else {
+        return None;
+    }
+
+    let mut format = ObjectFormat::Sha1;
+    loop {
+        let len = parse_pkt_len(body, pos)?;
+        if len == 0 {
+            return (pos + 4 == body.len()).then_some(format);
+        }
+        if len < 4 || pos + len > body.len() {
+            return None;
+        }
+        let line = strip_trailing_lf(&body[pos + 4..pos + len]);
+        if let Some(fmt) = line.strip_prefix(b"object-format=") {
+            format = match fmt {
+                b"sha1" => ObjectFormat::Sha1,
+                b"sha256" => ObjectFormat::Sha256,
+                _ => return None,
+            };
+        }
+        pos += len;
+    }
 }
 
 /// Whether `body` is a complete pkt-line-framed protocol v2 `ls-refs` response
@@ -5884,6 +6101,398 @@ mod tests {
         cache.shutdown();
         let err = cache
             .proxy_ls_refs(&repo, &ls_refs_a, Some("Authorization: Bearer tok"))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<UpstreamStopped>(),
+            Some(UpstreamStopped::Cancelled)
+        ));
+
+        let _ = stop_tx.send(());
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn parse_v2_info_refs_object_format_handles_sha1_sha256_and_rejects_v0_or_malformed() {
+        let mut implicit_sha1 = pkt_line("# service=git-upload-pack\n");
+        implicit_sha1.extend_from_slice(b"0000");
+        implicit_sha1.extend_from_slice(&pkt_line("version 2\n"));
+        implicit_sha1.extend_from_slice(&pkt_line("ls-refs=unborn\n"));
+        implicit_sha1.extend_from_slice(b"0000");
+        assert_eq!(
+            parse_v2_info_refs_object_format(&implicit_sha1),
+            Some(ObjectFormat::Sha1)
+        );
+
+        let mut explicit_sha1 = pkt_line("# service=git-upload-pack\n");
+        explicit_sha1.extend_from_slice(b"0000");
+        explicit_sha1.extend_from_slice(&pkt_line("version 2\n"));
+        explicit_sha1.extend_from_slice(&pkt_line("object-format=sha1\n"));
+        explicit_sha1.extend_from_slice(b"0000");
+        assert_eq!(
+            parse_v2_info_refs_object_format(&explicit_sha1),
+            Some(ObjectFormat::Sha1)
+        );
+
+        // `git http-backend` omits the `# service=` header in protocol v2.
+        let mut bare_v2 = pkt_line("version 2\n");
+        bare_v2.extend_from_slice(&pkt_line("object-format=sha1\n"));
+        bare_v2.extend_from_slice(b"0000");
+        assert_eq!(
+            parse_v2_info_refs_object_format(&bare_v2),
+            Some(ObjectFormat::Sha1)
+        );
+
+        let mut sha256 = pkt_line("# service=git-upload-pack\n");
+        sha256.extend_from_slice(b"0000");
+        sha256.extend_from_slice(&pkt_line("version 2\n"));
+        sha256.extend_from_slice(&pkt_line("object-format=sha256\n"));
+        sha256.extend_from_slice(b"0000");
+        assert_eq!(
+            parse_v2_info_refs_object_format(&sha256),
+            Some(ObjectFormat::Sha256)
+        );
+
+        // Rejects v0/v1, wrong service banner, missing flush, unknown object
+        // format, truncated frames, and trailing bytes.
+        let mut v0 = pkt_line("# service=git-upload-pack\n");
+        v0.extend_from_slice(b"0000");
+        v0.extend_from_slice(&pkt_line(&format!("{} HEAD\0multi_ack\n", "a".repeat(40))));
+        v0.extend_from_slice(b"0000");
+        assert_eq!(parse_v2_info_refs_object_format(&v0), None);
+
+        let mut bad_banner = pkt_line("# service=git-receive-pack\n");
+        bad_banner.extend_from_slice(b"0000");
+        assert_eq!(parse_v2_info_refs_object_format(&bad_banner), None);
+
+        let mut no_flush = pkt_line("# service=git-upload-pack\n");
+        no_flush.extend_from_slice(&pkt_line("version 2\n"));
+        assert_eq!(parse_v2_info_refs_object_format(&no_flush), None);
+
+        let mut bad_fmt = pkt_line("# service=git-upload-pack\n");
+        bad_fmt.extend_from_slice(b"0000");
+        bad_fmt.extend_from_slice(&pkt_line("version 2\n"));
+        bad_fmt.extend_from_slice(&pkt_line("object-format=md5\n"));
+        bad_fmt.extend_from_slice(b"0000");
+        assert_eq!(parse_v2_info_refs_object_format(&bad_fmt), None);
+
+        let mut trailing = explicit_sha1.clone();
+        trailing.extend_from_slice(b"0000");
+        assert_eq!(parse_v2_info_refs_object_format(&trailing), None);
+
+        assert_eq!(parse_v2_info_refs_object_format(b""), None);
+        assert_eq!(parse_v2_info_refs_object_format(b"0099# service"), None);
+        let mut trunc_ver = pkt_line("# service=git-upload-pack\n");
+        trunc_ver.extend_from_slice(b"00000099version 2");
+        assert_eq!(parse_v2_info_refs_object_format(&trunc_ver), None);
+        let mut trunc_cap = pkt_line("# service=git-upload-pack\n");
+        trunc_cap.extend_from_slice(b"0000");
+        trunc_cap.extend_from_slice(&pkt_line("version 2\n"));
+        trunc_cap.extend_from_slice(b"0099agent");
+        assert_eq!(parse_v2_info_refs_object_format(&trunc_cap), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn try_cold_v2_info_refs_probes_upstream_caches_local_caps_and_handles_errors() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode as AxumStatus, header};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        #[derive(Clone, Copy)]
+        enum Mode {
+            Sha1,
+            Sha256,
+            Gated,
+            Status(AxumStatus),
+            Redirect,
+            WrongCt,
+            V0Body,
+        }
+
+        #[derive(Clone)]
+        struct MockState {
+            mode: Arc<std::sync::Mutex<Mode>>,
+            gate: Arc<tokio::sync::Notify>,
+            seen_auth: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        }
+
+        let state = MockState {
+            mode: Arc::new(std::sync::Mutex::new(Mode::Sha1)),
+            gate: Arc::new(tokio::sync::Notify::new()),
+            seen_auth: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route(
+                "/repo.git/info/refs",
+                get(
+                    |State(st): State<MockState>, headers: HeaderMap| async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        st.seen_auth.lock().unwrap().push(auth);
+                        let mode = *st.mode.lock().unwrap();
+                        if matches!(mode, Mode::Gated) {
+                            st.gate.notified().await;
+                        }
+                        let v2_body = |fmt: &str| {
+                            let mut b = pkt_line("# service=git-upload-pack\n");
+                            b.extend_from_slice(b"0000");
+                            b.extend_from_slice(&pkt_line("version 2\n"));
+                            b.extend_from_slice(&pkt_line("bundle-uri\n"));
+                            b.extend_from_slice(&pkt_line(&format!("object-format={fmt}\n")));
+                            b.extend_from_slice(b"0000");
+                            b
+                        };
+                        match mode {
+                            Mode::Sha1 | Mode::Gated => (
+                                AxumStatus::OK,
+                                [(header::CONTENT_TYPE, UPLOAD_PACK_ADVERTISEMENT_CT)],
+                                Body::from(v2_body("sha1")),
+                            )
+                                .into_response(),
+                            Mode::Sha256 => (
+                                AxumStatus::OK,
+                                [(header::CONTENT_TYPE, UPLOAD_PACK_ADVERTISEMENT_CT)],
+                                Body::from(v2_body("sha256")),
+                            )
+                                .into_response(),
+                            Mode::Status(code) => code.into_response(),
+                            Mode::Redirect => {
+                                (AxumStatus::MOVED_PERMANENTLY, [(header::LOCATION, "/x")])
+                                    .into_response()
+                            }
+                            Mode::WrongCt => (
+                                AxumStatus::OK,
+                                [(header::CONTENT_TYPE, "text/plain")],
+                                Body::from(v2_body("sha1")),
+                            )
+                                .into_response(),
+                            Mode::V0Body => {
+                                let mut b = pkt_line("# service=git-upload-pack\n");
+                                b.extend_from_slice(b"0000");
+                                b.extend_from_slice(&pkt_line(&format!(
+                                    "{} refs/heads/main\n",
+                                    "a".repeat(40)
+                                )));
+                                b.extend_from_slice(b"0000");
+                                (
+                                    AxumStatus::OK,
+                                    [(header::CONTENT_TYPE, UPLOAD_PACK_ADVERTISEMENT_CT)],
+                                    Body::from(b),
+                                )
+                                    .into_response()
+                            }
+                        }
+                    },
+                ),
+            )
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let cache_root = tempfile::tempdir().unwrap();
+        let mut cfg = test_git_config();
+        cfg.upstream_auth_header = Some("Authorization: Bearer static-tok".into());
+        let cache = GitCache::new(cfg, Arc::new(Metrics::new()), None);
+
+        // Warm mirror returns None without calling HTTP.
+        let warm_dir = cache_root.path().join("warm.git");
+        std::fs::create_dir_all(&warm_dir).unwrap();
+        std::fs::write(warm_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let warm_repo = RepoRef {
+            name: "warm.git".into(),
+            upstream_url: format!("http://{addr}/repo.git"),
+            cache_dir: warm_dir,
+        };
+        assert!(
+            cache
+                .try_cold_v2_info_refs(&warm_repo, cache_root.path(), None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Non-HTTP upstream returns None.
+        let file_repo = RepoRef {
+            name: "cold.git".into(),
+            upstream_url: "file:///tmp/cold.git".into(),
+            cache_dir: cache_root.path().join("cold.git"),
+        };
+        assert!(
+            cache
+                .try_cold_v2_info_refs(&file_repo, cache_root.path(), None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let cold_repo = RepoRef {
+            name: "repo.git".into(),
+            upstream_url: format!("http://{addr}/repo.git"),
+            cache_dir: cache_root.path().join("repo.git"),
+        };
+
+        // Cold sha1 returns local capabilities (never leaking upstream-only
+        // `bundle-uri`) and does not clone `repo.git`.
+        let first = cache
+            .try_cold_v2_info_refs(&cold_repo, cache_root.path(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&first);
+        assert!(text.contains("version 2"), "{text}");
+        assert!(text.contains("object-format=sha1"), "{text}");
+        assert!(!text.contains("bundle-uri"), "{text}");
+        assert!(!cold_repo.cache_dir.exists());
+
+        // Second call hits the in-memory `v2_caps` cache and forwards client auth.
+        let second = cache
+            .try_cold_v2_info_refs(
+                &cold_repo,
+                cache_root.path(),
+                Some("Authorization: Bearer client-tok"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            state.seen_auth.lock().unwrap().as_slice(),
+            &[
+                Some("Bearer static-tok".to_string()),
+                Some("Bearer client-tok".to_string()),
+            ]
+        );
+
+        // A fresh GitCache reuses the already-initialized on-disk template repo.
+        let restarted = GitCache::new(test_git_config(), Arc::new(Metrics::new()), None);
+        assert_eq!(
+            restarted
+                .local_v2_capabilities(cache_root.path(), ObjectFormat::Sha1)
+                .await
+                .unwrap(),
+            first
+        );
+
+        // Cold sha256 initializes the sha256 template and advertises sha256.
+        *state.mode.lock().unwrap() = Mode::Sha256;
+        let sha256_caps = cache
+            .try_cold_v2_info_refs(&cold_repo, cache_root.path(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&sha256_caps).contains("object-format=sha256"),
+            "{}",
+            String::from_utf8_lossy(&sha256_caps)
+        );
+
+        // Auth rejections -> UpstreamAuthFailed.
+        for code in [
+            AxumStatus::UNAUTHORIZED,
+            AxumStatus::FORBIDDEN,
+            AxumStatus::NOT_FOUND,
+        ] {
+            *state.mode.lock().unwrap() = Mode::Status(code);
+            let err = cache
+                .try_cold_v2_info_refs(&cold_repo, cache_root.path(), None)
+                .await
+                .unwrap_err();
+            assert!(is_auth_failure(&err), "HTTP {code}");
+        }
+
+        // Redirects, 400/405, wrong CT, and v0 body -> None (fallback to clone).
+        for mode in [
+            Mode::Redirect,
+            Mode::Status(AxumStatus::BAD_REQUEST),
+            Mode::Status(AxumStatus::METHOD_NOT_ALLOWED),
+            Mode::WrongCt,
+            Mode::V0Body,
+        ] {
+            *state.mode.lock().unwrap() = mode;
+            assert!(
+                cache
+                    .try_cold_v2_info_refs(&cold_repo, cache_root.path(), None)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // 500 -> non-auth error.
+        *state.mode.lock().unwrap() = Mode::Status(AxumStatus::INTERNAL_SERVER_ERROR);
+        let err = cache
+            .try_cold_v2_info_refs(&cold_repo, cache_root.path(), None)
+            .await
+            .unwrap_err();
+        assert!(!is_auth_failure(&err));
+
+        // Timeout -> UpstreamStopped::TimedOut.
+        *state.mode.lock().unwrap() = Mode::Gated;
+        let short = cache
+            .clone()
+            .with_upstream_timeout(Duration::from_millis(50))
+            .unwrap();
+        let err = short
+            .try_cold_v2_info_refs(&cold_repo, cache_root.path(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<UpstreamStopped>(),
+            Some(UpstreamStopped::TimedOut)
+        ));
+        state.gate.notify_waiters();
+
+        // Failing `git init` and failing `upload-pack --advertise-refs` surface errors.
+        let fail_dir = tempfile::tempdir().unwrap();
+        let fail_init = write_failing_git(fail_dir.path(), "exit 7\n");
+        let mut fail_cfg = test_git_config();
+        fail_cfg.git_binary = fail_init.to_string_lossy().into_owned();
+        let fail_cache = GitCache::new(fail_cfg, Arc::new(Metrics::new()), None);
+        assert!(
+            fail_cache
+                .local_v2_capabilities(fail_dir.path(), ObjectFormat::Sha1)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("init v2 capability template failed")
+        );
+
+        let fail_adv = write_failing_git(
+            fail_dir.path(),
+            "if [ \"$1\" = init ]; then exec git \"$@\"; fi\nexit 8\n",
+        );
+        let mut adv_cfg = test_git_config();
+        adv_cfg.git_binary = fail_adv.to_string_lossy().into_owned();
+        let adv_cache = GitCache::new(adv_cfg, Arc::new(Metrics::new()), None);
+        assert!(
+            adv_cache
+                .local_v2_capabilities(fail_dir.path(), ObjectFormat::Sha1)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("advertise-refs on template failed")
+        );
+
+        // Shutdown -> UpstreamStopped::Cancelled.
+        cache.shutdown();
+        let err = cache
+            .try_cold_v2_info_refs(&cold_repo, cache_root.path(), None)
             .await
             .unwrap_err();
         assert!(matches!(
