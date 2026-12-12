@@ -418,6 +418,98 @@ async fn metrics_endpoint_renders_recorded_series() {
     );
 }
 
+#[tokio::test]
+async fn v2_ls_refs_upstream_failure_returns_bad_gateway() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback(axum::routing::any(|| async {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut st = state(anon_auth());
+    st.upstream_base = format!("http://{addr}");
+    let resp = router(st.clone())
+        .oneshot(
+            Request::post("/repo.git/git-upload-pack")
+                .header("git-protocol", "version=2")
+                .header(
+                    header::CONTENT_TYPE,
+                    "application/x-git-upload-pack-request",
+                )
+                .body(Body::from(&b"0014command=ls-refs\n0000"[..]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let scraped = st.metrics.gather();
+    assert!(
+        scraped.contains(
+            r#"gitcacheproxy_requests_total{kind="upload_pack",repo="-",result="upstream_error"} 1"#
+        ),
+        "{scraped}"
+    );
+
+    // Shutdown cancellation returns 502 without double-logging (`upstream_failure_logged`).
+    st.cache.shutdown();
+    let resp = router(st)
+        .oneshot(
+            Request::post("/repo.git/git-upload-pack")
+                .header("git-protocol", "version=2")
+                .header(
+                    header::CONTENT_TYPE,
+                    "application/x-git-upload-pack-request",
+                )
+                .body(Body::from(&b"0014command=ls-refs\n0000"[..]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    server.abort();
+}
+
+#[tokio::test]
+async fn cold_v2_info_refs_upstream_failure_returns_bad_gateway() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback(axum::routing::any(|| async {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut st = state(anon_auth());
+    st.upstream_base = format!("http://{addr}");
+    let resp = router(st.clone())
+        .oneshot(
+            Request::get("/repo.git/info/refs?service=git-upload-pack")
+                .header("git-protocol", "version=2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+
+    st.cache.shutdown();
+    let resp = router(st)
+        .oneshot(
+            Request::get("/repo.git/info/refs?service=git-upload-pack")
+                .header("git-protocol", "version=2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    server.abort();
+}
+
 // --- Test helpers ---------------------------------------------------------
 
 /// An anonymous `Auth`: no client credential is checked.
