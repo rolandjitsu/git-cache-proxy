@@ -27,7 +27,7 @@ async fn signals_cancel_upstream_before_http_drain() {
         let wrapper = root.path().join("git-wrapper");
         helpers::write_test_script(
             &wrapper,
-            "#!/bin/sh\nsleep 30 &\necho \"$$ $!\" > \"$READY_FIFO\"\nwait\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 1; fi\nsleep 30 &\necho \"$$ $!\" > \"$READY_FIFO\"\nwait\n",
         );
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

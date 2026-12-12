@@ -91,9 +91,11 @@ async fn main() -> Result<()> {
         )
     });
 
+    let multi_pack_reuse = git::detect_multi_pack_reuse(&cfg.git_binary).await;
     let cache = Arc::new(
         git::GitCache::new(git_cfg, metrics.clone(), index.clone())
-            .with_upstream_timeout(Duration::from_secs(cfg.upstream_timeout_seconds))?,
+            .with_upstream_timeout(Duration::from_secs(cfg.upstream_timeout_seconds))?
+            .with_multi_pack_reuse(multi_pack_reuse),
     );
 
     let upstream_base = cfg.upstream.trim_end_matches('/').to_string();
