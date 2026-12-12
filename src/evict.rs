@@ -973,7 +973,7 @@ mod tests {
         let idx = CacheIndex::new(root.to_path_buf(), 1, metrics.clone());
         let cache = Arc::new(GitCache::new(test_git_config(), metrics, Some(idx.clone())));
         let (_, lease) = cache
-            .ensure_fresh_leased(&repo, false, b"", None)
+            .ensure_fresh_leased(&repo, crate::git::PrepareMode::UploadPack, b"", None)
             .await
             .unwrap();
         // Promote the idle entries so `a.git` sits at the LRU tail.

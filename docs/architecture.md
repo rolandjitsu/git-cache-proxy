@@ -49,15 +49,32 @@ reimplemented wire format.
 ```
 GET  <repo>/info/refs?service=git-upload-pack
   1. resolve <repo> -> upstream URL + local bare mirror dir
-  2. clone --mirror (first time) or fetch --prune (coalesced per repo)
+  2. protocol v2 (warm mirror): serve local capabilities under a read lease
+     (no upstream call, no fetch lock)
+     cold mirror or v0/v1: clone --mirror or fetch --prune (coalesced per repo)
   3. serve `git upload-pack --advertise-refs` from the mirror
 POST <repo>/git-upload-pack
-  -> stream `git upload-pack --stateless-rpc` from the mirror (packfile)
+  - protocol v2 `command=ls-refs` (HTTP(S) upstream):
+      -> proxy validated metadata query to upstream (TTL-coalesced in static
+         mode, no object download, no fetch lock); fall back to mirror fetch
+         if upstream does not speak v2 `ls-refs`
+  - protocol v2 `command=fetch`:
+      -> if all wanted OIDs are local: stream `git upload-pack --stateless-rpc`
+         under a read lease without taking the fetch lock
+      -> on a miss: fetch only the missing OIDs under the fetch lock (falling
+         back to a mirror fetch if the miss exceeds `--max-wants` or upstream
+         refuses bare-SHA wants), then stream from the mirror
+  - protocol v0/v1:
+      -> backfill any missing `want`-by-SHA under the fetch lock, then stream
+         `git upload-pack --stateless-rpc` from the mirror
 anything git-receive-pack  -> 403 (read-only)
 ```
 
-Concurrent clients for the same repo are serialized so a burst triggers a single
-upstream fetch; a short TTL coalesces repeated requests.
+Concurrent clients for the same repo are serialized on upstream writes so a
+burst triggers a single fetch; a short TTL (`--fetch-ttl-seconds`) coalesces
+repeated v0/v1 refreshes and static-mode v2 `ls-refs` queries without serving
+indefinitely stale refs. Active readers hold a shared mirror read lease through
+Git process exit so eviction never invalidates an in-flight `upload-pack`.
 
 Upstream clone/fetch retries recognized transient network failures up to three
 times after the first attempt, waiting 1, 2, then 4 seconds. This includes TLS
