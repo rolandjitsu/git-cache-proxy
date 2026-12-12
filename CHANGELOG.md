@@ -3,6 +3,12 @@
 All notable changes are documented here. This file is managed by
 [knope](https://knope.tech/) from the Conventional Commits on `main`; do not edit it by
 hand.
+## 0.3.2 (2026-12-12)
+
+### Fixes
+
+- bump alpine from 3.24 to 3.25
+
 ## 0.3.1 (2026-12-08)
 
 ### Fixes
