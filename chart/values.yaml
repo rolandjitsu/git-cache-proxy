@@ -103,6 +103,9 @@ config:
   # Build commit-graph and scoped MIDX bitmaps (refs/heads, refs/tags) in the
   # background after clones and full-ref fetches. Off by default.
   mirrorIndex: false
+  # Ref patterns to exclude from mirror clones and refreshes, e.g. ["refs/pull/*"].
+  # Applies to new clones and future fetches. Empty mirrors all refs (default).
+  mirrorExcludeRefs: []
   # Log filter directive, e.g. `info` or `git_cache_proxy=debug,tower=warn`.
   logLevel: info
   # Log output: `text` (human) or `json` (for log shippers).

@@ -170,6 +170,7 @@ async fn background_refresh_pulls_new_upstream_commits_without_a_client_request(
                 concurrency: 1,
             }),
             mirror_index: false,
+            mirror_exclude_refs: Vec::new(),
         },
         metrics.clone(),
         None,
