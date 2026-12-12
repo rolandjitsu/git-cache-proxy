@@ -392,7 +392,7 @@ fn parse_download_action(json: &Value) -> Result<(String, HeaderMap)> {
 /// Parse a full header line (`Name: value`) into a typed name/value pair, marking the
 /// value sensitive so it is redacted from any debug output. `None` if either half is
 /// not a valid header token.
-fn parse_header_line(line: &str) -> Option<(HeaderName, HeaderValue)> {
+pub(crate) fn parse_header_line(line: &str) -> Option<(HeaderName, HeaderValue)> {
     let (name, value) = line.split_once(':')?;
     let name = HeaderName::from_bytes(name.trim().as_bytes()).ok()?;
     let mut value = HeaderValue::from_str(value.trim()).ok()?;

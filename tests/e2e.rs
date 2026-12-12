@@ -18,7 +18,7 @@ use axum::http::{Request, StatusCode};
 use git_cache_proxy::auth::Auth;
 use git_cache_proxy::config::UpstreamCredential;
 use git_cache_proxy::evict::CacheIndex;
-use git_cache_proxy::git::{GitCache, GitConfig};
+use git_cache_proxy::git::{GitCache, GitConfig, RefreshConfig};
 use git_cache_proxy::lfs::{Lfs, LfsConfig};
 use git_cache_proxy::metrics::Metrics;
 use git_cache_proxy::repo::resolve;
@@ -1597,6 +1597,544 @@ async fn upload_pack_runs_with_pack_options() {
     assert!(rpc.contains("-c pack.windowMemory=64m"), "{rpc}");
 }
 
+/// Real Git protocol v2 over HTTP: warm `GET /info/refs` serves capabilities
+/// locally, `POST ls-refs` proxies live metadata to upstream without fetching
+/// objects, `POST fetch` pulls only missing OIDs (ignoring unrelated branches
+/// and PR refs), and concurrent reads outrun a held background refresh lock.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_live_ls_refs_and_on_demand_fetch_avoid_full_ref_refresh() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::Ordering;
+
+    // --- Build a bare upstream repo served over HTTP via `git http-backend`. ---
+    let work = tempfile::tempdir().unwrap();
+    git(work.path(), &["init", "-q", "-b", "main", "."]);
+    std::fs::write(work.path().join("README.md"), "v1\n").unwrap();
+    git(work.path(), &["add", "."]);
+    git(work.path(), &["commit", "-q", "-m", "init"]);
+
+    let up = tempfile::tempdir().unwrap();
+    let upstream_repo = up.path().join("repo.git");
+    git(
+        work.path(),
+        &[
+            "clone",
+            "-q",
+            "--mirror",
+            ".",
+            upstream_repo.to_str().unwrap(),
+        ],
+    );
+    // Allow upload-pack over HTTP without authentication.
+    git(&upstream_repo, &["config", "http.uploadpack", "true"]);
+    let http_up = spawn_git_http_upstream(up.path().to_path_buf()).await;
+
+    // Gate only full-ref refresh fetches (`+refs/*:refs/*`) so we can hold the
+    // real per-repo `fetch_lock` while v2 readers complete.
+    let gate_dir = tempfile::tempdir().unwrap();
+    let gate = gate_dir.path().join("gate");
+    std::fs::create_dir_all(&gate).unwrap();
+    let wrapper = gate_dir.path().join("git-wrapper");
+    helpers::write_test_script(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *'+refs/*:refs/*'*)\n    printf x > '{started}'\n    i=0; while test ! -e '{release}'; do i=$((i+1)); test $i -lt 200 || exit 1; sleep 0.05; done\n    ;;\nesac\nexec git \"$@\"\n",
+            started = gate.join("started").display(),
+            release = gate.join("release").display(),
+        ),
+    );
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cache_root = tempfile::tempdir().unwrap();
+    let metrics = Arc::new(Metrics::new());
+    let cfg = GitConfig {
+        git_binary: wrapper.to_str().unwrap().into(),
+        // Zero TTL so any legacy refresh triggers immediately while v2 stays live.
+        fetch_ttl: Duration::ZERO,
+        refresh: Some(RefreshConfig {
+            interval: Duration::from_millis(20),
+            active_window: Duration::from_secs(86400),
+            concurrency: 1,
+        }),
+        ..helpers::test_git_config()
+    };
+    let cache = Arc::new(GitCache::new(cfg, metrics.clone(), None));
+    let state = AppState {
+        cache: cache.clone(),
+        lfs: Arc::new(Lfs::new(
+            LfsConfig {
+                upstream_base: http_up.base.clone(),
+                cache_root: cache_root.path().to_path_buf(),
+                upstream_auth_header: None,
+            },
+            None,
+        )),
+        upstream_base: http_up.base.clone(),
+        cache_root: cache_root.path().to_path_buf(),
+        auth: Arc::new(Auth::anonymous()),
+        upstream_credential: UpstreamCredential::Static,
+        max_decoded_body: 512 * 1024 * 1024,
+        max_concurrent: 8,
+        metrics: metrics.clone(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.unwrap();
+    });
+
+    // 1. Cold clone populates the mirror.
+    let dest = tempfile::tempdir().unwrap();
+    let checkout = dest.path().join("checkout");
+    let url = format!("http://{addr}/repo.git");
+    let (ok, log) = git_try(
+        dest.path(),
+        &[
+            "-c",
+            "protocol.version=2",
+            "clone",
+            "-q",
+            url.as_str(),
+            checkout.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(ok, "cold clone failed: {log}");
+    assert!(metrics.gather().contains(r#"op="clone""#));
+
+    // 2. Push new commits to `main`, an unrelated branch `other`, and a PR ref.
+    std::fs::write(work.path().join("README.md"), "v2-main\n").unwrap();
+    git(work.path(), &["commit", "-q", "-am", "main v2"]);
+    let main_v2 = git(work.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+    git(
+        work.path(),
+        &["push", "-q", upstream_repo.to_str().unwrap(), "main"],
+    );
+
+    git(work.path(), &["checkout", "-q", "-b", "other"]);
+    std::fs::write(work.path().join("other.txt"), "unrelated branch\n").unwrap();
+    git(work.path(), &["add", "other.txt"]);
+    git(work.path(), &["commit", "-q", "-m", "other commit"]);
+    let other_sha = git(work.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+    git(
+        work.path(),
+        &["push", "-q", upstream_repo.to_str().unwrap(), "other"],
+    );
+
+    git(work.path(), &["checkout", "-q", "--orphan", "pr-branch"]);
+    std::fs::write(work.path().join("pr.txt"), "pr payload\n").unwrap();
+    git(work.path(), &["add", "pr.txt"]);
+    git(work.path(), &["commit", "-q", "-m", "pr commit"]);
+    let pr_sha = git(work.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+    git(
+        work.path(),
+        &[
+            "push",
+            "-q",
+            upstream_repo.to_str().unwrap(),
+            "HEAD:refs/pull/1/head",
+        ],
+    );
+
+    // 3. v2 fetch of `main` gets live `main_v2` via targeted fetch without any
+    // full-ref `+refs/*:refs/*` fetch and without pulling `other_sha` or `pr_sha`.
+    let (ok, log) = git_try(
+        &checkout,
+        &[
+            "-c",
+            "protocol.version=2",
+            "fetch",
+            "--no-tags",
+            "-q",
+            url.as_str(),
+            "main",
+        ],
+    )
+    .await;
+    assert!(ok, "v2 main fetch failed: {log}");
+    assert_eq!(git(&checkout, &["rev-parse", "FETCH_HEAD"]).trim(), main_v2);
+    let scraped = metrics.gather();
+    assert!(
+        !scraped.contains(r#"op="fetch""#),
+        "v2 branch fetch must not trigger a full-ref fetch:\n{scraped}"
+    );
+    assert_eq!(want_fetch_ok_count(&scraped), 1);
+
+    let mirror_dir = cache_root.path().join("repo.git");
+    assert!(
+        !Command::new("git")
+            .current_dir(&mirror_dir)
+            .args(["cat-file", "-e", &other_sha])
+            .status()
+            .unwrap()
+            .success(),
+        "unrelated branch commit must not have been downloaded"
+    );
+    assert!(
+        !Command::new("git")
+            .current_dir(&mirror_dir)
+            .args(["cat-file", "-e", &pr_sha])
+            .status()
+            .unwrap()
+            .success(),
+        "unrelated PR ref commit must not have been downloaded"
+    );
+
+    // 4. v2 `ls-remote` returns live `other_sha` directly from upstream with
+    // zero object downloads.
+    let ls_out = git(
+        dest.path(),
+        &[
+            "-c",
+            "protocol.version=2",
+            "ls-remote",
+            url.as_str(),
+            "refs/heads/other",
+        ],
+    );
+    assert!(ls_out.contains(&other_sha), "{ls_out}");
+    assert_eq!(want_fetch_ok_count(&metrics.gather()), 1);
+
+    // 5. While a background refresh holds `fetch_lock`, prefix-limited and
+    // unfiltered v2 `ls-remote`, plus branch and exact-SHA v2 `fetch` of
+    // already-local `main_v2`, all complete without waiting for it.
+    let refresh = cache.start_refresh().unwrap();
+    wait_until("refresh gate", || gate.join("started").exists()).await;
+
+    let ls_during_refresh = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new("git")
+            .args([
+                "-c",
+                "protocol.version=2",
+                "ls-remote",
+                url.as_str(),
+                "main",
+            ])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("v2 ls-remote must not block on held fetch_lock")
+    .unwrap();
+    assert!(ls_during_refresh.status.success());
+    assert!(String::from_utf8_lossy(&ls_during_refresh.stdout).contains(&main_v2));
+
+    let unfiltered_ls = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new("git")
+            .args(["-c", "protocol.version=2", "ls-remote", url.as_str()])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("unfiltered v2 ls-remote must not block on held fetch_lock")
+    .unwrap();
+    assert!(unfiltered_ls.status.success());
+    let unfiltered_out = String::from_utf8_lossy(&unfiltered_ls.stdout);
+    assert!(unfiltered_out.contains(&main_v2), "{unfiltered_out}");
+    assert!(unfiltered_out.contains(&other_sha), "{unfiltered_out}");
+    assert!(unfiltered_out.contains(&pr_sha), "{unfiltered_out}");
+
+    let client2 = dest.path().join("client2");
+    git(dest.path(), &["init", "-q", client2.to_str().unwrap()]);
+    let fetch_during_refresh = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new("git")
+            .current_dir(&client2)
+            .args([
+                "-c",
+                "protocol.version=2",
+                "fetch",
+                "--no-tags",
+                url.as_str(),
+                "main",
+            ])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("v2 cached fetch must not block on held fetch_lock")
+    .unwrap();
+    assert!(
+        fetch_during_refresh.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fetch_during_refresh.stderr)
+    );
+    assert_eq!(git(&client2, &["rev-parse", "FETCH_HEAD"]).trim(), main_v2);
+
+    let client3 = dest.path().join("client3");
+    git(dest.path(), &["init", "-q", client3.to_str().unwrap()]);
+    let sha_fetch_during_refresh = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new("git")
+            .current_dir(&client3)
+            .args([
+                "-c",
+                "protocol.version=2",
+                "fetch",
+                "--no-tags",
+                url.as_str(),
+                &main_v2,
+            ])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("v2 exact-SHA cached fetch must not block on held fetch_lock")
+    .unwrap();
+    assert!(
+        sha_fetch_during_refresh.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sha_fetch_during_refresh.stderr)
+    );
+    assert_eq!(git(&client3, &["rev-parse", "FETCH_HEAD"]).trim(), main_v2);
+
+    tokio::fs::write(gate.join("release"), b"done")
+        .await
+        .unwrap();
+    cache.shutdown();
+    refresh.await.unwrap();
+    assert!(http_up.ls_refs_hits.load(Ordering::SeqCst) >= 3);
+    server.abort();
+    http_up.server.abort();
+}
+
+/// Static-mode `ls-refs` TTL cache coalesces repeat v2 `ls-remote` queries
+/// within `fetch_ttl` into one upstream metadata POST.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_ls_refs_ttl_cache_coalesces_repeated_static_queries() {
+    use std::sync::atomic::Ordering;
+
+    let work = tempfile::tempdir().unwrap();
+    git(work.path(), &["init", "-q", "-b", "main", "."]);
+    git(
+        work.path(),
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    );
+    let head = git(work.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let up = tempfile::tempdir().unwrap();
+    let upstream_repo = up.path().join("repo.git");
+    git(
+        work.path(),
+        &[
+            "clone",
+            "-q",
+            "--mirror",
+            ".",
+            upstream_repo.to_str().unwrap(),
+        ],
+    );
+    git(&upstream_repo, &["config", "http.uploadpack", "true"]);
+    let http_up = spawn_git_http_upstream(up.path().to_path_buf()).await;
+
+    let cache_root = tempfile::tempdir().unwrap();
+    let metrics = Arc::new(Metrics::new());
+    let cfg = GitConfig {
+        fetch_ttl: Duration::from_secs(60),
+        ..helpers::test_git_config()
+    };
+    let state = AppState {
+        cache: Arc::new(GitCache::new(cfg, metrics.clone(), None)),
+        lfs: Arc::new(Lfs::new(
+            LfsConfig {
+                upstream_base: http_up.base.clone(),
+                cache_root: cache_root.path().to_path_buf(),
+                upstream_auth_header: None,
+            },
+            None,
+        )),
+        upstream_base: http_up.base.clone(),
+        cache_root: cache_root.path().to_path_buf(),
+        auth: Arc::new(Auth::anonymous()),
+        upstream_credential: UpstreamCredential::Static,
+        max_decoded_body: 512 * 1024 * 1024,
+        max_concurrent: 8,
+        metrics,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.unwrap();
+    });
+
+    let url = format!("http://{addr}/repo.git");
+    // Two identical v2 `ls-remote` calls within the 60s TTL: first warms mirror
+    // + queries upstream `ls-refs`, second hits the `ls-refs` TTL cache.
+    for _ in 0..2 {
+        let out = git(
+            work.path(),
+            &[
+                "-c",
+                "protocol.version=2",
+                "ls-remote",
+                url.as_str(),
+                "main",
+            ],
+        );
+        assert!(out.contains(&head), "{out}");
+    }
+    // Cold clone did 1 upstream ls-refs (from `git clone --mirror`), plus 1
+    // proxied ls-refs on the first `ls-remote`, and 0 on the second.
+    let hits_after_second = http_up.ls_refs_hits.load(Ordering::SeqCst);
+    let out = git(
+        work.path(),
+        &[
+            "-c",
+            "protocol.version=2",
+            "ls-remote",
+            url.as_str(),
+            "main",
+        ],
+    );
+    assert!(out.contains(&head), "{out}");
+    assert_eq!(
+        http_up.ls_refs_hits.load(Ordering::SeqCst),
+        hits_after_second,
+        "repeat v2 ls-refs within fetch_ttl must hit the cache"
+    );
+
+    server.abort();
+    http_up.server.abort();
+}
+
+/// HTTP-router check: legacy v0/v1 `POST /git-upload-pack` and an empty-body v2
+/// `POST /git-upload-pack` must still wait on a held `fetch_lock` rather than
+/// taking the v2 capability or cached-want fast path.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_and_empty_v2_posts_wait_for_a_held_fetch_lock() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let work = tempfile::tempdir().unwrap();
+    git(work.path(), &["init", "-q", "-b", "main", "."]);
+    std::fs::write(work.path().join("README.md"), "hello\n").unwrap();
+    git(work.path(), &["add", "."]);
+    git(work.path(), &["commit", "-q", "-m", "init"]);
+    let sha = git(work.path(), &["rev-parse", "HEAD"]);
+
+    let up = tempfile::tempdir().unwrap();
+    let upstream_repo = up.path().join("repo.git");
+    git(
+        work.path(),
+        &[
+            "clone",
+            "-q",
+            "--mirror",
+            ".",
+            upstream_repo.to_str().unwrap(),
+        ],
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let gate = root.path().join("gate");
+    std::fs::create_dir_all(&gate).unwrap();
+    let wrapper = root.path().join("git-wrapper");
+    helpers::write_test_script(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *'+refs/*:refs/*'*)\n    printf x > '{started}'\n    i=0; while test ! -e '{release}'; do i=$((i+1)); test $i -lt 200 || exit 1; sleep 0.05; done\n    ;;\nesac\nexec git \"$@\"\n",
+            started = gate.join("started").display(),
+            release = gate.join("release").display(),
+        ),
+    );
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cache_root = tempfile::tempdir().unwrap();
+    let metrics = Arc::new(Metrics::new());
+    let upstream_base = format!("file://{}", up.path().display());
+    let cfg = GitConfig {
+        git_binary: wrapper.to_str().unwrap().into(),
+        fetch_ttl: Duration::ZERO,
+        refresh: Some(RefreshConfig {
+            interval: Duration::from_millis(20),
+            active_window: Duration::from_secs(86400),
+            concurrency: 1,
+        }),
+        ..helpers::test_git_config()
+    };
+    let cache = Arc::new(GitCache::new(cfg, metrics.clone(), None));
+    let state = AppState {
+        cache: cache.clone(),
+        lfs: Arc::new(Lfs::new(
+            LfsConfig {
+                upstream_base: upstream_base.clone(),
+                cache_root: cache_root.path().to_path_buf(),
+                upstream_auth_header: None,
+            },
+            None,
+        )),
+        upstream_base: upstream_base.clone(),
+        cache_root: cache_root.path().to_path_buf(),
+        auth: Arc::new(Auth::anonymous()),
+        upstream_credential: UpstreamCredential::Static,
+        max_decoded_body: 512 * 1024 * 1024,
+        max_concurrent: 8,
+        metrics,
+    };
+
+    let repo = resolve("repo.git", &upstream_base, cache_root.path()).unwrap();
+    cache.ensure_fresh(&repo, true, b"", None).await.unwrap();
+
+    let refresh = cache.start_refresh().unwrap();
+    wait_until("refresh gate", || gate.join("started").exists()).await;
+
+    let mut pending = Vec::new();
+    let mut want = pkt(&format!("want {}\n", sha.trim()));
+    want.extend_from_slice(b"0000");
+    want.extend(pkt("done\n"));
+    for (version, body) in [
+        ("version=2", Vec::new()),
+        ("version=0", want.clone()),
+        ("version=1", want),
+    ] {
+        let app = router(state.clone());
+        let mut response = tokio::spawn(async move {
+            let resp = app
+                .oneshot(
+                    Request::post("/repo.git/git-upload-pack")
+                        .header("git-protocol", version)
+                        .header("content-type", "application/x-git-upload-pack-request")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            (resp.status(), std::time::Instant::now())
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut response)
+                .await
+                .is_err(),
+            "{version} incorrectly bypassed fetch_lock"
+        );
+        pending.push(response);
+    }
+
+    let before_release = std::time::Instant::now();
+    tokio::fs::write(gate.join("release"), b"done")
+        .await
+        .unwrap();
+
+    for response in pending {
+        let (status, completed_at) = tokio::time::timeout(Duration::from_secs(5), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(completed_at >= before_release);
+        assert!(status.is_success() || status.is_server_error(), "{status}");
+    }
+    cache.shutdown();
+    refresh.await.unwrap();
+}
+
 // --- Test helpers ---------------------------------------------------------
 
 /// Run a git command in `cwd` with a hermetic identity/config, asserting success.
@@ -1741,4 +2279,118 @@ fn want_fetch_ok_count(scraped: &str) -> u64 {
         })
         .and_then(|n| n.trim().parse().ok())
         .unwrap_or(0)
+}
+
+#[cfg(unix)]
+struct HttpGitUpstream {
+    base: String,
+    ls_refs_hits: Arc<std::sync::atomic::AtomicUsize>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+/// Real `git http-backend` over HTTP for testing v2 `ls-refs` proxying and
+/// on-demand object fetch end-to-end.
+#[cfg(unix)]
+async fn spawn_git_http_upstream(root: std::path::PathBuf) -> HttpGitUpstream {
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::extract::State;
+    use axum::http::Response;
+    use axum::routing::any;
+
+    let ls_refs_hits = Arc::new(AtomicUsize::new(0));
+    let state = (root, ls_refs_hits.clone());
+    let app = Router::new()
+        .fallback(any(
+            |State((root, hits)): State<(std::path::PathBuf, Arc<AtomicUsize>)>,
+             req: Request<Body>| async move {
+                let (parts, body) = req.into_parts();
+                let body = axum::body::to_bytes(body, 64 * 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                if parts.uri.path().ends_with("/git-upload-pack")
+                    && body
+                        .windows(b"command=ls-refs".len())
+                        .any(|w| w == b"command=ls-refs")
+                {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }
+                let header = |name: &str| {
+                    parts
+                        .headers
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .map(String::from)
+                };
+                let mut cmd = tokio::process::Command::new("git");
+                cmd.arg("http-backend")
+                    .env("GIT_PROJECT_ROOT", &root)
+                    .env("GIT_HTTP_EXPORT_ALL", "1")
+                    .env("REQUEST_METHOD", parts.method.as_str())
+                    .env("PATH_INFO", parts.uri.path())
+                    .env("QUERY_STRING", parts.uri.query().unwrap_or(""))
+                    .env("CONTENT_LENGTH", body.len().to_string())
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                if let Some(ct) = header("content-type") {
+                    cmd.env("CONTENT_TYPE", ct);
+                }
+                if let Some(gp) = header("git-protocol") {
+                    cmd.env("GIT_PROTOCOL", gp);
+                }
+                let mut child = cmd.spawn().expect("spawn git http-backend");
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(&body)
+                    .await
+                    .expect("write http-backend stdin");
+                let out = child
+                    .wait_with_output()
+                    .await
+                    .expect("git http-backend output");
+                let sep = out
+                    .stdout
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .expect("CGI header separator");
+                let head = std::str::from_utf8(&out.stdout[..sep]).expect("utf-8 CGI headers");
+                let body = out.stdout[sep + 4..].to_vec();
+                let mut status = StatusCode::OK;
+                let mut builder = Response::builder();
+                for line in head.split("\r\n") {
+                    let Some((k, v)) = line.split_once(':') else {
+                        continue;
+                    };
+                    let v = v.trim();
+                    if k.eq_ignore_ascii_case("status") {
+                        let code: u16 = v
+                            .split_whitespace()
+                            .next()
+                            .and_then(|n| n.parse().ok())
+                            .unwrap_or(200);
+                        status = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
+                    } else {
+                        builder = builder.header(k, v);
+                    }
+                }
+                builder.status(status).body(Body::from(body)).unwrap()
+            },
+        ))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    HttpGitUpstream {
+        base: format!("http://{addr}"),
+        ls_refs_hits,
+        server,
+    }
 }
