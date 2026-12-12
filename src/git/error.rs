@@ -34,6 +34,20 @@ pub fn upstream_failure_logged(err: &anyhow::Error) -> bool {
     failure_kind(err).is_some()
 }
 
+/// Whether upstream explicitly rejected a bare-SHA want as unadvertised (as
+/// opposed to the object not existing at all), signalling that a full-ref
+/// mirror fetch can satisfy it on a strict upstream.
+pub(super) fn upstream_disallows_unadvertised_want(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<UpstreamFailed>()
+            .is_some_and(|failed| {
+                let text = String::from_utf8_lossy(&failed.stderr).to_ascii_lowercase();
+                text.contains("does not allow request for unadvertised object")
+            })
+    })
+}
+
 /// The `error_kind` of an upstream failure; `None` for a local error (spawn,
 /// staging cleanup), which is left to the caller to log.
 pub(super) fn failure_kind(err: &anyhow::Error) -> Option<FailureKind> {
@@ -497,5 +511,34 @@ plain https://git.example/a/b.git and ssh://git@git.example/a/b.git
             UpstreamAuthFailed.to_string(),
             "upstream rejected the credential"
         );
+    }
+
+    #[test]
+    fn upstream_disallows_unadvertised_want_matches_strict_rejection_only() {
+        let strict: anyhow::Error = UpstreamFailed {
+            operation: "fetch (want-by-sha)".into(),
+            repo: "repo.git".into(),
+            attempts: 1,
+            status: ExitStatus::default(),
+            kind: FailureKind::Unknown,
+            stderr: b"error: Server does not allow request for unadvertised object deadbeef\n"
+                .to_vec(),
+        }
+        .into();
+        assert!(upstream_disallows_unadvertised_want(&strict));
+
+        let missing: anyhow::Error = UpstreamFailed {
+            operation: "fetch (want-by-sha)".into(),
+            repo: "repo.git".into(),
+            attempts: 1,
+            status: ExitStatus::default(),
+            kind: FailureKind::Unknown,
+            stderr: b"fatal: remote error: upload-pack: not our ref deadbeef\n".to_vec(),
+        }
+        .into();
+        assert!(!upstream_disallows_unadvertised_want(&missing));
+        assert!(!upstream_disallows_unadvertised_want(&anyhow::anyhow!(
+            "other"
+        )));
     }
 }

@@ -19,6 +19,7 @@
 //! behaviour.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -30,6 +31,9 @@ use tokio::sync::{Notify, watch};
 use crate::git::GitCache;
 use crate::metrics::Metrics;
 
+/// Retry cadence when eviction skipped at least one busy mirror and the cache
+/// is still over cap.
+const EVICTION_RETRY: Duration = Duration::from_secs(1);
 /// How often the background task reconciles the in-memory index against disk,
 /// dropping entries whose mirror an operator deleted out of band. Only a
 /// coarse resync of the cache-size gauges, so a slow cadence is plenty.
@@ -180,22 +184,32 @@ impl CacheIndex {
         self.set_gauges(&inner);
     }
 
-    /// Pop least-recently-used mirrors off the tail until the total would be back
-    /// under the cap, removing them from the index. Returns `(name, dir)` for each
-    /// so the caller can delete it from disk. Empty when already under cap.
-    fn take_victims(&self) -> Vec<(String, PathBuf)> {
-        let mut inner = self.lock();
-        let mut victims = Vec::new();
-        while inner.total > self.max_bytes {
-            let Some((name, size)) = inner.cache.pop_lru() else {
-                break;
-            };
-            inner.total -= size;
-            let dir = self.cache_root.join(&name);
-            victims.push((name, dir));
+    /// Snapshot entries in least-recently-used order when the total exceeds the
+    /// cap. Does not remove them from the index: busy mirrors stay accounted
+    /// until eviction actually removes them.
+    fn eviction_candidates(&self) -> Vec<String> {
+        let inner = self.lock();
+        if inner.total <= self.max_bytes {
+            return Vec::new();
         }
-        self.set_gauges(&inner);
-        victims
+        inner
+            .cache
+            .iter()
+            .rev()
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Remove an evicted entry from the index unless a concurrent replacement
+    /// has already marked it dirty for remeasurement.
+    fn forget_evicted(&self, name: &str) {
+        let mut inner = self.lock();
+        if !inner.dirty.contains(name)
+            && let Some(size) = inner.cache.pop(name)
+        {
+            inner.total -= size;
+            self.set_gauges(&inner);
+        }
     }
 
     /// Drop tracked entries whose on-disk path has vanished, correcting the total
@@ -273,20 +287,23 @@ pub async fn run(
         // Run first: covers the startup-over-cap permit and any signal that arrived
         // while the previous pass ran (a stored `notify_one` permit makes the next
         // wait return immediately, so no work is missed).
-        maintain(&cache, &index).await;
+        let deferred = maintain(&cache, &index).await;
         tokio::select! {
             biased; // prefer shutdown over work/reconcile when several are ready
             _ = shutdown.changed() => break,
             _ = reconcile.tick() => index.reconcile_missing().await,
             _ = index.work.notified() => {}
+            _ = tokio::time::sleep(EVICTION_RETRY), if deferred && index.totals().0 > index.max_bytes => {}
         }
     }
     tracing::debug!("cache evictor stopped");
 }
 
 /// One maintenance pass: (re)measure changed mirrors, then evict the LRU tail until
-/// under the cap. All disk IO lives here, off the request path.
-async fn maintain(cache: &GitCache, index: &CacheIndex) {
+/// under the cap. Returns `true` if at least one candidate was skipped because it
+/// was busy, signalling [`run`] to schedule a short retry. All disk IO lives here,
+/// off the request path.
+async fn maintain(cache: &GitCache, index: &CacheIndex) -> bool {
     let dirty = index.take_dirty();
     if !dirty.is_empty() {
         let dirs: Vec<(String, PathBuf)> = dirty
@@ -309,29 +326,49 @@ async fn maintain(cache: &GitCache, index: &CacheIndex) {
         }
     }
 
-    for (name, dir) in index.take_victims() {
+    let mut deferred = false;
+    for name in index.eviction_candidates() {
+        if index.totals().0 <= index.max_bytes {
+            break;
+        }
+        let dir = index.cache_dir(&name);
         // An LFS object is a single immutable file: a plain unlink is enough (an open
         // reader keeps the inode via POSIX unlink semantics), so it skips the mirror's
-        // rename-then-remove dance. A mirror goes through `GitCache::evict`, which
-        // serializes against an in-flight clone/fetch for that repo.
+        // rename-then-remove dance. A mirror goes through `GitCache::try_evict`, which
+        // skips busy slots so one active clone does not stall evicting idle entries.
         let result = if is_lfs_blob(&name) {
-            match tokio::fs::remove_file(&dir).await {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(anyhow::Error::from(e)),
-            }
+            evict_blob(index, &name, tokio::fs::remove_file(&dir)).await
         } else {
-            cache.evict(&name, &dir).await
+            let result = cache.try_evict(&name, &dir).await;
+            if matches!(result, Ok(true)) {
+                index.forget_evicted(&name);
+            }
+            result
         };
         match result {
-            Ok(()) => {
+            Ok(true) => {
                 index.metrics.record_eviction();
                 tracing::info!(entry = %name, "evicted idle cache entry");
             }
-            // The entry is already out of the index; a failed unlink just leaves an
-            // untracked file/dir on disk, which the next startup scan picks back up.
+            Ok(false) => deferred = true,
             Err(e) => tracing::warn!(entry = %name, error = %e, "evict failed"),
         }
+    }
+    deferred
+}
+
+/// Drop the LFS entry from the index before unlinking so a concurrent download
+/// that republishes the same object after unlink retains its accounting.
+async fn evict_blob(
+    index: &CacheIndex,
+    name: &str,
+    unlink: impl Future<Output = std::io::Result<()>>,
+) -> anyhow::Result<bool> {
+    index.forget_evicted(name);
+    match unlink.await {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -578,8 +615,9 @@ mod tests {
                 .await
                 .unwrap();
             idx.set_size("a.git", 1024);
-            let victims = idx.take_victims();
-            assert_eq!(victims[0].0, "a.git");
+            let victims = idx.eviction_candidates();
+            assert_eq!(victims[0], "a.git");
+            idx.forget_evicted("a.git");
             // The eviction cancels the running refresh instead of waiting it out.
             tokio::time::timeout(
                 Duration::from_secs(5),
@@ -635,8 +673,11 @@ mod tests {
         // Each mirror is ~4 KiB; a 6000-byte cap leaves room for one, so the two
         // oldest are popped, oldest first.
         let idx = CacheIndex::new(root.to_path_buf(), 6000, Arc::new(Metrics::new()));
-        let names: Vec<String> = idx.take_victims().into_iter().map(|(n, _)| n).collect();
-        assert_eq!(names, vec!["old.git".to_string(), "mid.git".to_string()]);
+        let names = idx.eviction_candidates();
+        assert_eq!(names, vec!["old.git", "mid.git", "new.git"]);
+        assert_eq!(idx.totals().1, 3); // selection does not remove entries
+        idx.forget_evicted("old.git");
+        idx.forget_evicted("mid.git");
         assert_eq!(idx.totals().1, 1); // one mirror left in the index
     }
 
@@ -659,8 +700,8 @@ mod tests {
 
         let idx = CacheIndex::new(root.to_path_buf(), 6000, Arc::new(Metrics::new()));
         idx.touch("old.git"); // now the most-recently-used, must be spared
-        let names: Vec<String> = idx.take_victims().into_iter().map(|(n, _)| n).collect();
-        assert_eq!(names, vec!["mid.git".to_string(), "new.git".to_string()]);
+        let names = idx.eviction_candidates();
+        assert_eq!(names, vec!["mid.git", "new.git", "old.git"]);
     }
 
     #[tokio::test]
@@ -859,6 +900,128 @@ mod tests {
         idx.mark_changed("recloning.git");
         idx.reconcile_missing().await;
         assert_eq!(idx.totals(), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn lfs_republication_between_unlink_and_return_keeps_new_accounting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = CacheIndex::new(tmp.path().to_path_buf(), 1, Arc::new(Metrics::new()));
+        let key = format!("{}/ab/ab{}", crate::repo::LFS_OBJECTS_DIR, "c".repeat(62));
+        let path = index.cache_dir(&key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"same immutable object").unwrap();
+        index.record_blob(&key, 21);
+        assert!(
+            evict_blob(&index, &key, async {
+                assert_eq!(index.totals(), (0, 0));
+                tokio::fs::remove_file(&path).await?;
+                let incoming = tmp.path().join("incoming");
+                tokio::fs::write(&incoming, b"same immutable object").await?;
+                tokio::fs::rename(incoming, &path).await?;
+                index.record_blob(&key, 21);
+                Ok(())
+            })
+            .await
+            .unwrap()
+        );
+        assert_eq!(index.totals(), (21, 1));
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn lfs_unlink_failure_drops_entry_from_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = CacheIndex::new(tmp.path().to_path_buf(), 1, Arc::new(Metrics::new()));
+        let key = "blob";
+        index.record_blob(key, 21);
+        assert!(
+            evict_blob(&index, key, async {
+                Err(std::io::Error::from(ErrorKind::PermissionDenied))
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(index.totals(), (0, 0));
+
+        index.record_blob(key, 21);
+        assert!(
+            evict_blob(&index, key, async {
+                Err(std::io::Error::from(ErrorKind::NotFound))
+            })
+            .await
+            .unwrap()
+        );
+        assert_eq!(index.totals(), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_mirror_stays_accounted_does_not_block_other_evictions_and_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let repo = crate::repo::resolve("a.git", "https://example.com", root).unwrap();
+        make_mirror(&repo.cache_dir, 4096, None);
+        let other = root.join("b.git");
+        make_mirror(&other, 4096, None);
+        let blob = root
+            .join(crate::repo::LFS_OBJECTS_DIR)
+            .join("ab")
+            .join(format!("ab{}", "c".repeat(62)));
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        write_file(&blob, b"cached LFS object", None);
+
+        let metrics = Arc::new(Metrics::new());
+        let idx = CacheIndex::new(root.to_path_buf(), 1, metrics.clone());
+        let cache = Arc::new(GitCache::new(test_git_config(), metrics, Some(idx.clone())));
+        let (_, lease) = cache
+            .ensure_fresh_leased(&repo, crate::git::PrepareMode::UploadPack, b"", None)
+            .await
+            .unwrap();
+        // Promote the idle entries so `a.git` sits at the LRU tail.
+        idx.touch("b.git");
+        idx.touch(blob.strip_prefix(root).unwrap().to_str().unwrap());
+
+        assert!(maintain(&cache, &idx).await);
+        assert!(repo.cache_dir.exists());
+        assert!(!other.exists());
+        assert!(!blob.exists());
+        assert_eq!(idx.totals(), (measure(&repo.cache_dir).0, 1));
+
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(run(cache, idx.clone(), rx));
+        tokio::time::sleep(EVICTION_RETRY).await;
+        assert!(repo.cache_dir.exists());
+        drop(lease);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while idx.totals().1 != 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!repo.cache_dir.exists());
+        tx.send(true).unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rename_error_does_not_mark_pass_deferred() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mirror = root.join("a.git");
+        make_mirror(&mirror, 4096, None);
+        // A regular file at the eviction trash path makes `clean_staging` fail.
+        let trash = root.join(format!("a.git{}", crate::repo::EVICTING_SUFFIX));
+        std::fs::write(&trash, b"blocker").unwrap();
+
+        let metrics = Arc::new(Metrics::new());
+        let idx = CacheIndex::new(root.to_path_buf(), 1, metrics.clone());
+        let cache = GitCache::new(test_git_config(), metrics, Some(idx.clone()));
+        assert!(
+            !maintain(&cache, &idx).await,
+            "an IO error must not schedule a 1s busy-retry loop"
+        );
+        assert!(mirror.exists());
+        assert_eq!(idx.totals().1, 1);
     }
 
     #[cfg(unix)]
