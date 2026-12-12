@@ -243,6 +243,55 @@ async fn a_v2_ls_refs_auth_failure_becomes_a_client_401() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_v2_info_refs_auth_failure_becomes_a_client_401() {
+    let up = make_upstream();
+    let backend = Backend::spawn(up.path().to_path_buf()).await;
+    let mut st = client_state(&backend.base).await;
+    st.auth = Arc::new(
+        Auth::build(
+            helpers::github_auth_config(&backend.base, 3600),
+            Arc::new(Metrics::new()),
+        )
+        .unwrap(),
+    );
+
+    // Seed the auth Allow verdict via a cold v2 GET (no clone happens).
+    let resp = send(
+        st.clone(),
+        Request::get(REFS)
+            .header(header::AUTHORIZATION, "Bearer s3cret-token")
+            .header("git-protocol", "version=2")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
+    assert!(!st.cache_root.join("repo.git").exists());
+
+    // Revoke upstream while the Allow verdict is cached: cold v2 GET hits
+    // upstream, gets 401, returns 401 to the client, and invalidates Allow.
+    backend.reject(true);
+    let resp = send(
+        st.clone(),
+        Request::get(REFS)
+            .header(header::AUTHORIZATION, "Bearer s3cret-token")
+            .header("git-protocol", "version=2")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::UNAUTHORIZED, "{}", resp.body);
+    assert_eq!(
+        resp.www_authenticate.as_deref(),
+        Some(r#"Basic realm="git-cache-proxy""#)
+    );
+    assert_eq!(
+        get(st, REFS, "Bearer s3cret-token").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_lfs_object_get_re_batches_with_the_sealed_credential() {
     let up = make_upstream();
     let backend = Backend::spawn(up.path().to_path_buf()).await;

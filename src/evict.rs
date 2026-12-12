@@ -419,8 +419,9 @@ fn find_mirrors(cache_root: &Path) -> Vec<Scanned> {
             if fname.ends_with(crate::repo::INCOMING_SUFFIX)
                 || fname.ends_with(crate::repo::EVICTING_SUFFIX)
                 || fname == crate::repo::LFS_OBJECTS_DIR
+                || fname == crate::repo::CAPABILITIES_DIR
             {
-                continue; // the LFS store is scanned separately by `find_lfs_blobs`
+                continue; // reserved internal dirs are not mirrors
             }
             stack.push(entry.path());
         }
@@ -775,6 +776,12 @@ mod tests {
         make_mirror(&root.join("good.git"), 1024, None);
         // A non-directory entry at the root must be ignored by the walk.
         std::fs::write(root.join("stray.txt"), b"x").unwrap();
+        // Template repos for cold v2 capability advertisements are not mirrors.
+        make_mirror(
+            &root.join(crate::repo::CAPABILITIES_DIR).join("sha1"),
+            128,
+            None,
+        );
         // Crashed clone/eviction leftovers must not be scanned as mirrors.
         make_mirror(
             &root.join(format!("wip.git{}", crate::repo::INCOMING_SUFFIX)),
