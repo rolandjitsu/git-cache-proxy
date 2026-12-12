@@ -1348,6 +1348,43 @@ async fn clone_with_low_big_file_threshold_serves_large_blob_intact() {
     proxy.server.abort();
 }
 
+/// A client disconnecting mid-advertisement must reap `git upload-pack --advertise-refs`
+/// so its mirror read lease is released promptly.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnected_get_reaps_advertisement_git() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let up = tempfile::tempdir().unwrap();
+    let upstream = up.path().join("repo.git");
+    git(up.path(), &["init", "--bare", upstream.to_str().unwrap()]);
+    let bin = tempfile::tempdir().unwrap();
+    let marker = bin.path().join("advertise.pid");
+    let wrapper = bin.path().join("git-wrapper");
+    helpers::write_test_script(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *--advertise-refs*) printf '%s' $$ > '{pid}.tmp'; mv '{pid}.tmp' '{pid}'; exec sleep 12;; esac\nexec git \"$@\"\n",
+            pid = marker.display(),
+        ),
+    );
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let proxy = start_proxy_with_git(up.path(), "8m", wrapper.to_str().unwrap()).await;
+    let mut conn = tokio::net::TcpStream::connect(proxy.addr).await.unwrap();
+    conn.write_all(b"GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: proxy\r\nGit-Protocol: version=2\r\n\r\n").await.unwrap();
+    wait_until("advertisement process", || marker.exists()).await;
+    let pid = std::fs::read_to_string(&marker).unwrap().parse().unwrap();
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+    assert!(rustix::process::test_kill_process(pid).is_ok());
+    conn.set_zero_linger().unwrap();
+    drop(conn);
+    wait_until("advertisement process reaped", || {
+        rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+    })
+    .await;
+    proxy.server.abort();
+}
+
 /// A client that hangs up mid-serve must not leave `upload-pack`'s children
 /// running. The fake git stands in for `upload-pack`: it starts a silent
 /// grandchild, as `pack-objects` is while it counts objects, and never writes.
