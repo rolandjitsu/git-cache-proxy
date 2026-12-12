@@ -216,6 +216,10 @@ pub struct Metrics {
     /// advertisement) | upload_pack (the packfile stream, timed to EOF). Observed
     /// only on success.
     serve_duration: HistogramVec,
+    /// `upload_pack_pack_start_seconds{repo}` - time from `upload-pack` start to
+    /// the first packfile byte (sideband-1 pack payload or raw `PACK` header),
+    /// isolating pack computation from client download drain.
+    upload_pack_pack_start: HistogramVec,
 }
 
 impl Metrics {
@@ -314,6 +318,15 @@ impl Metrics {
             &["kind", "repo"],
         )
         .expect("valid metric");
+        let upload_pack_pack_start = HistogramVec::new(
+            HistogramOpts::new(
+                "gitcacheproxy_upload_pack_pack_start_seconds",
+                "Time from upload-pack start to first packfile byte in seconds",
+            )
+            .buckets(DURATION_BUCKETS.to_vec()),
+            &["repo"],
+        )
+        .expect("valid metric");
         registry
             .register(Box::new(requests.clone()))
             .expect("register requests");
@@ -356,6 +369,9 @@ impl Metrics {
         registry
             .register(Box::new(serve_duration.clone()))
             .expect("register serve_duration");
+        registry
+            .register(Box::new(upload_pack_pack_start.clone()))
+            .expect("register upload_pack_pack_start");
         Self {
             registry,
             requests,
@@ -372,6 +388,7 @@ impl Metrics {
             auth_cache_hits,
             upstream_duration,
             serve_duration,
+            upload_pack_pack_start,
         }
     }
 
@@ -465,6 +482,13 @@ impl Metrics {
             .observe(seconds);
     }
 
+    /// Observe the time from `upload-pack` start to the first packfile byte.
+    pub fn observe_upload_pack_pack_start(&self, repo: &str, seconds: f64) {
+        self.upload_pack_pack_start
+            .with_label_values(&[repo])
+            .observe(seconds);
+    }
+
     pub fn gather(&self) -> String {
         let mut buf = Vec::new();
         let enc = TextEncoder::new();
@@ -506,6 +530,7 @@ mod tests {
         m.record_auth_cache_hit();
         m.observe_upstream(UpstreamOp::Clone, "group/foo.git", 1.5);
         m.observe_serve(ServeKind::UploadPack, "group/foo.git", 2.0);
+        m.observe_upload_pack_pack_start("group/foo.git", 0.5);
 
         let out = m.gather();
         assert!(out.contains("gitcacheproxy_cache_bytes 2048"));
@@ -527,6 +552,9 @@ mod tests {
         ));
         assert!(out.contains(
             r#"gitcacheproxy_serve_duration_seconds_count{kind="upload_pack",repo="group/foo.git"} 1"#
+        ));
+        assert!(out.contains(
+            r#"gitcacheproxy_upload_pack_pack_start_seconds_count{repo="group/foo.git"} 1"#
         ));
         assert!(out.contains(
             r#"gitcacheproxy_requests_total{kind="info_refs",repo="group/foo.git",result="ok"} 1"#

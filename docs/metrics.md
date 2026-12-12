@@ -19,6 +19,7 @@
 | `auth_cache_hits_total`     | counter   | -                      | Token checks answered from the `--auth-ttl-seconds` verdict cache             |
 | `upstream_duration_seconds` | histogram | `op`, `repo`           | Wall-clock duration of successful upstream clones/fetches                     |
 | `serve_duration_seconds`    | histogram | `kind`, `repo`         | Time to serve a client, measured to the end of the response                   |
+| `upload_pack_pack_start_seconds` | histogram | `repo`            | Time from `upload-pack` start to the first packfile byte                      |
 
 Label values:
 
@@ -61,4 +62,8 @@ Notes:
   objects are shared across repos, and junk credentials name arbitrary ones.
 - Local-vs-upstream share: `cached / sum without (outcome) (cache_outcome_total)`.
 - Histograms are observed on success only, with buckets from 50ms to 300s.
+- Compare `upload_pack_pack_start_seconds` against
+  `serve_duration_seconds{kind="upload_pack"}` to separate local `pack-objects`
+  computation from client download drain; non-pack responses (negotiation-only
+  rounds or `ls-refs` fallbacks) do not record `upload_pack_pack_start_seconds`.
 

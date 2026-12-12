@@ -319,6 +319,8 @@ pub struct GitCache {
     /// Cached local `git upload-pack --advertise-refs` capabilities per object
     /// format, used to answer cold v2 `GET /info/refs` without cloning first.
     v2_caps: Arc<Mutex<HashMap<ObjectFormat, Bytes>>>,
+    /// Pass `-c pack.allowPackReuse=multi` to `git upload-pack` (Git >= 2.44).
+    multi_pack_reuse: bool,
 }
 
 impl GitCache {
@@ -356,6 +358,7 @@ impl GitCache {
             http,
             ls_refs_cache: Arc::new(std::sync::Mutex::new(LsRefsCache::new())),
             v2_caps: Arc::new(Mutex::new(HashMap::new())),
+            multi_pack_reuse: false,
         }
     }
 
@@ -364,6 +367,13 @@ impl GitCache {
         validate_upstream_timeout(timeout)?;
         self.upstream_timeout = timeout;
         Ok(self)
+    }
+
+    /// Enable `-c pack.allowPackReuse=multi` on `git upload-pack` (requires Git >= 2.44;
+    /// probe with [`detect_multi_pack_reuse`]).
+    pub fn with_multi_pack_reuse(mut self, enabled: bool) -> Self {
+        self.multi_pack_reuse = enabled;
+        self
     }
 
     /// Reject new upstream work and cancel active preparation and advertisements
@@ -1196,6 +1206,9 @@ impl GitCache {
         // streamed packfile, recorded when the stream reaches EOF (see `TimedReader`).
         let started = Instant::now();
         let mut cmd = self.local_cmd(git_protocol);
+        if self.multi_pack_reuse {
+            cmd.arg("-c").arg("pack.allowPackReuse=multi");
+        }
         cmd.arg("upload-pack")
             .arg("--stateless-rpc")
             .arg(&repo.cache_dir)
@@ -1252,6 +1265,9 @@ impl GitCache {
                 read_progress_tx,
                 completion_rx,
             }),
+            pack_detector: PackStartDetector::default(),
+            pack_start: None,
+            bytes: 0,
             eof: false,
         };
         Ok(ReaderStream::new(timed))
@@ -1641,6 +1657,37 @@ impl GitCache {
         }
         c
     }
+}
+
+/// Probe `git --version` to check whether `pack.allowPackReuse=multi` is
+/// supported (Git >= 2.44). Returns `false` on older Git or if the probe fails
+/// so legacy binaries (where the key is a boolean) keep single-pack reuse.
+pub async fn detect_multi_pack_reuse(git_binary: &str) -> bool {
+    let Ok(out) = Command::new(git_binary)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .await
+    else {
+        return false;
+    };
+    out.status.success()
+        && git_version_supports_multi_pack_reuse(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn git_version_supports_multi_pack_reuse(output: &str) -> bool {
+    let mut parts = output.split_whitespace();
+    let Some(version) = parts.find(|t| *t == "version").and_then(|_| parts.next()) else {
+        return false;
+    };
+    let mut nums = version.split('.');
+    let (Some(major), Some(minor)) = (
+        nums.next().and_then(|s| s.parse::<u32>().ok()),
+        nums.next().and_then(|s| s.parse::<u32>().ok()),
+    ) else {
+        return false;
+    };
+    (major, minor) >= (2, 44)
 }
 
 /// Validate the budget for both library configuration and CLI parsing.
@@ -2037,6 +2084,115 @@ fn kill_group(_child: &Child) -> std::io::Result<()> {
     Err(std::io::Error::other("process groups are unix-only"))
 }
 
+/// Streaming detector for the first packfile byte in `git upload-pack` stdout.
+/// Handles sideband-framed packfiles (v2 `packfile\n` + channel 1, or v0/v1
+/// sideband channel 1 starting with `\x01PACK`) and raw non-sideband `PACK`
+/// headers without buffering payloads.
+#[derive(Debug)]
+struct PackStartDetector {
+    state: PackDetectState,
+    in_v2_packfile: bool,
+}
+
+impl Default for PackStartDetector {
+    fn default() -> Self {
+        Self {
+            state: PackDetectState::Header {
+                buf: [0; 4],
+                len: 0,
+            },
+            in_v2_packfile: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum PackDetectState {
+    Header {
+        buf: [u8; 4],
+        len: usize,
+    },
+    Payload {
+        buf: [u8; 9],
+        captured: usize,
+        remaining: usize,
+        exact_packfile_len: bool,
+    },
+    Done,
+}
+
+impl PackStartDetector {
+    fn feed(&mut self, mut chunk: &[u8]) -> bool {
+        while !chunk.is_empty() {
+            match &mut self.state {
+                PackDetectState::Done => return false,
+                PackDetectState::Header { buf, len } => {
+                    let take = (4 - *len).min(chunk.len());
+                    buf[*len..*len + take].copy_from_slice(&chunk[..take]);
+                    *len += take;
+                    chunk = &chunk[take..];
+                    if *len < 4 {
+                        return false;
+                    }
+                    let hdr = *buf;
+                    if hdr == *b"PACK" {
+                        self.state = PackDetectState::Done;
+                        return true;
+                    }
+                    match parse_pkt_len(&hdr, 0) {
+                        None => {
+                            self.state = PackDetectState::Done;
+                            return false;
+                        }
+                        Some(0..=4) => {
+                            *len = 0;
+                        }
+                        Some(n) => {
+                            self.state = PackDetectState::Payload {
+                                buf: [0; 9],
+                                captured: 0,
+                                remaining: n - 4,
+                                exact_packfile_len: n == 13,
+                            };
+                        }
+                    }
+                }
+                PackDetectState::Payload {
+                    buf,
+                    captured,
+                    remaining,
+                    exact_packfile_len,
+                } => {
+                    let take = (*remaining).min(chunk.len());
+                    if *captured < 9 {
+                        let copy = (9 - *captured).min(take);
+                        buf[*captured..*captured + copy].copy_from_slice(&chunk[..copy]);
+                        *captured += copy;
+                    }
+                    if (self.in_v2_packfile && *captured >= 1 && buf[0] == 1)
+                        || (*captured >= 5 && &buf[..5] == b"\x01PACK")
+                    {
+                        self.state = PackDetectState::Done;
+                        return true;
+                    }
+                    chunk = &chunk[take..];
+                    *remaining -= take;
+                    if *remaining == 0 {
+                        if *exact_packfile_len && *buf == *b"packfile\n" {
+                            self.in_v2_packfile = true;
+                        }
+                        self.state = PackDetectState::Header {
+                            buf: [0; 4],
+                            len: 0,
+                        };
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Wraps `upload-pack`'s stdout to record how long the packfile took to serve.
 /// The duration spans from the RPC starting to the stream reaching EOF - or the
 /// client disconnecting, caught by `Drop` - so it includes the client's read
@@ -2047,6 +2203,9 @@ pub struct TimedReader<R> {
     repo: String,
     recorder: Option<(Arc<Metrics>, Instant)>,
     lifecycle: Option<ResponseLifecycle>,
+    pack_detector: PackStartDetector,
+    pack_start: Option<Duration>,
+    bytes: u64,
     eof: bool,
 }
 
@@ -2058,11 +2217,12 @@ struct ResponseLifecycle {
 impl<R> TimedReader<R> {
     fn record(&mut self) {
         if let Some((metrics, started)) = self.recorder.take() {
-            metrics.observe_serve(
-                ServeKind::UploadPack,
-                &self.repo,
-                started.elapsed().as_secs_f64(),
-            );
+            let total = started.elapsed();
+            metrics.observe_serve(ServeKind::UploadPack, &self.repo, total.as_secs_f64());
+            let (repo, total_ms, bytes) =
+                (self.repo.as_str(), total.as_millis() as u64, self.bytes);
+            let pack_start_ms = self.pack_start.map(|d| d.as_millis() as u64);
+            tracing::debug!(repo, pack_start_ms, total_ms, bytes, "finished upload-pack");
         }
     }
 }
@@ -2104,7 +2264,18 @@ impl<R: AsyncRead + Unpin> AsyncRead for TimedReader<R> {
         let before = buf.filled().len();
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
-                this.eof = buf.filled().len() == before;
+                let newly_read = &buf.filled()[before..];
+                this.eof = newly_read.is_empty();
+                if !this.eof {
+                    this.bytes = this.bytes.saturating_add(newly_read.len() as u64);
+                    if this.pack_detector.feed(newly_read)
+                        && let Some((metrics, started)) = &this.recorder
+                    {
+                        let elapsed = started.elapsed();
+                        this.pack_start = Some(elapsed);
+                        metrics.observe_upload_pack_pack_start(&this.repo, elapsed.as_secs_f64());
+                    }
+                }
                 if let Some(lifecycle) = &this.lifecycle {
                     lifecycle.read_progress_tx.send_replace(ReadProgress {
                         last_read_at: Instant::now(),
@@ -4516,6 +4687,9 @@ mod tests {
             repo: "group/foo.git".into(),
             recorder: Some((metrics.clone(), Instant::now())),
             lifecycle: None,
+            pack_detector: PackStartDetector::default(),
+            pack_start: None,
+            bytes: 0,
             eof: false,
         };
         // Reading to EOF drives the final zero-byte read, which records once.
@@ -6192,6 +6366,74 @@ mod tests {
         assert_eq!(parse_v2_info_refs_object_format(&trunc_cap), None);
     }
 
+    #[test]
+    fn git_version_parser_checks_multi_pack_reuse_floor() {
+        assert!(!git_version_supports_multi_pack_reuse("git version 2.43.0"));
+        assert!(!git_version_supports_multi_pack_reuse("git version 1.99.0"));
+        assert!(git_version_supports_multi_pack_reuse("git version 2.44.0"));
+        assert!(git_version_supports_multi_pack_reuse(
+            "git version 2.54.0 (Apple Git-157)"
+        ));
+        assert!(git_version_supports_multi_pack_reuse("git version 3.0.1"));
+        assert!(!git_version_supports_multi_pack_reuse("not git output"));
+        assert!(!git_version_supports_multi_pack_reuse(
+            "git version abc.def"
+        ));
+    }
+
+    #[test]
+    fn pack_start_detector_handles_v2_v0_raw_split_and_non_pack() {
+        // Protocol v2: header, flush/delim/empty pkts, progress sideband, then channel 1.
+        let mut v2 = Vec::new();
+        v2.extend_from_slice(&pkt_line("acknowledgments\n"));
+        v2.extend_from_slice(b"0001");
+        v2.extend_from_slice(b"0004");
+        v2.extend_from_slice(&pkt_line("packfile\n"));
+        v2.extend_from_slice(&pkt_line("\x02Enumerating objects: 42, done.\n"));
+        let pack_offset = v2.len();
+        v2.extend_from_slice(&pkt_line("\x01PACK\x00\x00\x00\x02rest"));
+        v2.extend_from_slice(b"0000");
+
+        let mut det = PackStartDetector::default();
+        assert!(!det.feed(&v2[..pack_offset]));
+        assert!(det.feed(&v2[pack_offset..]));
+        // Subsequent feeds after detection are ignored.
+        assert!(!det.feed(b"0009\x01PACK"));
+
+        // Byte-at-a-time streaming fires on the first sideband-1 byte in v2.
+        let mut byte_det = PackStartDetector::default();
+        let mut fired_at = None;
+        for (idx, b) in v2.iter().enumerate() {
+            if byte_det.feed(std::slice::from_ref(b)) {
+                fired_at = Some(idx);
+                break;
+            }
+        }
+        assert_eq!(fired_at, Some(pack_offset + 4));
+
+        // Protocol v0/v1 sideband: NAK + progress + \x01PACK.
+        let mut v0_sb = Vec::new();
+        v0_sb.extend_from_slice(&pkt_line("NAK\n"));
+        v0_sb.extend_from_slice(&pkt_line("\x02Counting objects: 10\n"));
+        v0_sb.extend_from_slice(&pkt_line("\x01PACK\x00\x00\x00\x02"));
+        let mut det = PackStartDetector::default();
+        assert!(det.feed(&v0_sb));
+
+        // Protocol v0/v1 raw (no sideband): NAK + raw PACK header.
+        let mut v0_raw = pkt_line("NAK\n");
+        v0_raw.extend_from_slice(b"PACK\x00\x00\x00\x02");
+        let mut det = PackStartDetector::default();
+        assert!(det.feed(&v0_raw));
+
+        // Non-pack response (e.g. ls-refs) and unparsable bytes never fire.
+        let mut non_pack = pkt_line("0123456789abcdef0123456789abcdef01234567 HEAD\n");
+        non_pack.extend_from_slice(b"0000");
+        let mut det = PackStartDetector::default();
+        assert!(!det.feed(&non_pack));
+        let mut bad = PackStartDetector::default();
+        assert!(!bad.feed(b"zzzznot-pktline"));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn try_cold_v2_info_refs_probes_upstream_caches_local_caps_and_handles_errors() {
@@ -6504,6 +6746,62 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_pack_records_pack_start_metric_debug_log_and_multi_reuse_probe() {
+        use tracing::instrument::WithSubscriber;
+
+        let (dir, repo, oids) = wanted_oids_fixture();
+        let multi = detect_multi_pack_reuse("git").await;
+        let cache = GitCache::new(test_git_config(), Arc::new(Metrics::new()), None)
+            .with_multi_pack_reuse(multi);
+        cache.ensure_fresh(&repo, true, b"", None).await.unwrap();
+        let mut req = pkt_line("command=fetch\n");
+        req.extend_from_slice(b"0001");
+        req.extend_from_slice(&pkt_line(&format!("want {}\n", oids[1])));
+        req.extend_from_slice(&pkt_line("done\n"));
+        req.extend_from_slice(b"0000");
+        let logs = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(logs.reopen().unwrap())
+            .finish();
+
+        async {
+            let stream = cache
+                .upload_pack_rpc(&repo, Some("version=2"), Bytes::from(req))
+                .await
+                .unwrap();
+            let mut reader = tokio_util::io::StreamReader::new(stream);
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).await.unwrap();
+            assert!(out.windows(4).any(|w| w == b"PACK"));
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let gathered = cache.metrics.gather();
+        assert!(
+            gathered.contains(
+                r#"gitcacheproxy_upload_pack_pack_start_seconds_count{repo="repo.git"} 1"#
+            ),
+            "{gathered}"
+        );
+        let logged = std::fs::read_to_string(logs.path()).unwrap();
+        assert!(logged.contains("finished upload-pack"), "{logged}");
+        assert!(logged.contains("pack_start_ms="), "{logged}");
+        assert!(logged.contains("total_ms="), "{logged}");
+        assert!(logged.contains("bytes="), "{logged}");
+
+        // Legacy and missing binaries report multi-pack reuse as unsupported.
+        let old_git = write_failing_git(dir.path(), "echo 'git version 2.43.0'\n");
+        assert!(!detect_multi_pack_reuse(old_git.to_str().unwrap()).await);
+        let missing = dir.path().join("no-such-git");
+        assert!(!detect_multi_pack_reuse(missing.to_str().unwrap()).await);
+    }
+
     async fn wait_for_marker(path: &Path) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(5), async {
             while !path.exists() {
@@ -6633,6 +6931,9 @@ mod tests {
                 read_progress_tx,
                 completion_rx,
             }),
+            pack_detector: PackStartDetector::default(),
+            pack_start: None,
+            bytes: 0,
             eof: false,
         }
     }
