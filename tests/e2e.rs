@@ -1383,16 +1383,21 @@ async fn check_upload_pack_disconnect(reset_connection: bool) {
 
     let bin = tempfile::tempdir().unwrap();
     let pid_file = bin.path().join("grandchild.pid");
+    let pid_tmp = bin.path().join("grandchild.pid.tmp");
     let fake_git = bin.path().join("fake-git");
+    // Write to a sibling temp file and rename so `pid_file.exists()` cannot
+    // observe an empty file before `echo` flushes the PID.
     helpers::write_test_script(
         &fake_git,
         format!(
             "#!/bin/sh\n\
              case \"$*\" in\n\
              *--advertise-refs*) ;;\n\
-             *upload-pack*) sleep 30 & echo $! > '{}'; wait; exit 0 ;;\n\
+             *upload-pack*) sleep 30 & echo $! > '{}' && mv '{}' '{}'; wait; exit 0 ;;\n\
              esac\n\
              exec git \"$@\"\n",
+            pid_tmp.display(),
+            pid_tmp.display(),
             pid_file.display()
         ),
     );
