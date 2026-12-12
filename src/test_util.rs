@@ -19,6 +19,7 @@ pub(crate) fn test_git_config() -> GitConfig {
         pack_threads: None,
         pack_window_memory: None,
         refresh: None,
+        on_demand_fetch: false,
     }
 }
 

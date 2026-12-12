@@ -52,12 +52,25 @@ GET  <repo>/info/refs?service=git-upload-pack
   2. clone --mirror (first time) or fetch --prune (coalesced per repo)
   3. serve `git upload-pack --advertise-refs` from the mirror
 POST <repo>/git-upload-pack
+  -> backfill any `want`-by-SHA the mirror is missing, then
   -> stream `git upload-pack --stateless-rpc` from the mirror (packfile)
 anything git-receive-pack  -> 403 (read-only)
 ```
 
 Concurrent clients for the same repo are serialized so a burst triggers a single
 upstream fetch; a short TTL coalesces repeated requests.
+
+With `--on-demand-fetch`, a warm mirror serves protocol v2 ref advertisements without a
+full-ref fetch. GET, explicit protocol v2 `ls-refs`, and requests whose wants
+are already local skip the per-repo fetch lock. Git still handles negotiation
+and ref visibility. A read lease protects the mirror from eviction until the
+serving Git process exits. Eviction takes the fetch lock before the exclusive
+lease; a cache miss drops its read lease before it takes the fetch lock.
+
+A cold mirror still starts with `clone --mirror`. A missing SHA still uses the
+existing backfill under the fetch lock; it does not refresh other refs. Enable
+periodic refresh if clients need up-to-date ref listings. With the flag off, or for protocol v0 and v1, the request path still uses
+the fetch lock and GET still honors the fetch TTL. See [issue #96](https://github.com/rolandjitsu/git-cache-proxy/issues/96).
 
 Upstream clone/fetch retries recognized transient network failures up to three
 times after the first attempt, waiting 1, 2, then 4 seconds. This includes TLS

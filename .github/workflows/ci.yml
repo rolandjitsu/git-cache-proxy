@@ -130,6 +130,15 @@ jobs:
         run: |
           set -euo pipefail
           helm lint chart
+          for enabled in false true; do
+            args=()
+            if [[ "$enabled" == true ]]; then
+              args=(--set config.onDemandFetch=true)
+            fi
+            helm template release chart "${args[@]}" \
+              | grep -A1 'name: GITCACHEPROXY_ON_DEMAND_FETCH$' \
+              | grep -Fx "              value: \"$enabled\""
+          done
           # Render under a few value combinations so the conditional templates
           # (Ingress, emptyDir, ServiceMonitor, CA trust, auth secrets) are all
           # exercised, then validate each render against the Kubernetes schemas.

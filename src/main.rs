@@ -71,6 +71,7 @@ async fn main() -> Result<()> {
         pack_threads: cfg.pack_threads,
         pack_window_memory: cfg.pack_window_memory.clone(),
         refresh: cfg.refresh_config(),
+        on_demand_fetch: cfg.on_demand_fetch,
     };
 
     let metrics = Arc::new(metrics::Metrics::new());

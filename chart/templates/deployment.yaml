@@ -79,6 +79,8 @@ spec:
               value: {{ .Values.config.maxConcurrentRefreshes | quote }}
             - name: GITCACHEPROXY_FETCH_TTL_SECONDS
               value: {{ .Values.config.fetchTtlSeconds | quote }}
+            - name: GITCACHEPROXY_ON_DEMAND_FETCH
+              value: {{ .Values.config.onDemandFetch | quote }}
             - name: GITCACHEPROXY_CACHE_MAX_MB
               value: {{ .Values.config.cacheMaxMb | quote }}
             - name: GITCACHEPROXY_MAX_CONCURRENT_REQUESTS

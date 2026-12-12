@@ -169,6 +169,7 @@ async fn background_refresh_pulls_new_upstream_commits_without_a_client_request(
                 active_window: Duration::from_secs(86400),
                 concurrency: 1,
             }),
+            on_demand_fetch: false,
         },
         metrics.clone(),
         None,

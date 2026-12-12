@@ -226,6 +226,11 @@ pub struct Config {
     #[arg(long, env = "GITCACHEPROXY_FETCH_TTL_SECONDS", default_value_t = 10)]
     pub fetch_ttl_seconds: u64,
 
+    /// Serve warm v2 ref discovery and local wants without waiting for full-ref
+    /// refresh. Enable periodic refresh to keep ref listings current.
+    #[arg(long, env = "GITCACHEPROXY_ON_DEMAND_FETCH")]
+    pub on_demand_fetch: bool,
+
     /// Pause between refresh round starts; 0 disables background refresh.
     #[arg(
         long,
