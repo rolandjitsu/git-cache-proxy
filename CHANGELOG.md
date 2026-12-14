@@ -3,6 +3,14 @@
 All notable changes are documented here. This file is managed by
 [knope](https://knope.tech/) from the Conventional Commits on `main`; do not edit it by
 hand.
+## 0.3.5 (2026-12-14)
+
+### Features
+
+- observe pack start and enable multi reuse
+- add opt-in background mirror indexing
+- add opt-in mirror refspec exclusion
+
 ## 0.3.4 (2026-12-14)
 
 ### Features
