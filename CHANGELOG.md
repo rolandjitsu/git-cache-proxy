@@ -3,6 +3,12 @@
 All notable changes are documented here. This file is managed by
 [knope](https://knope.tech/) from the Conventional Commits on `main`; do not edit it by
 hand.
+## 0.3.4 (2026-12-14)
+
+### Features
+
+- serve cold v2 info/refs without cloning
+
 ## 0.3.3 (2026-12-14)
 
 ### Features
