@@ -3,6 +3,13 @@
 All notable changes are documented here. This file is managed by
 [knope](https://knope.tech/) from the Conventional Commits on `main`; do not edit it by
 hand.
+## 0.3.3 (2026-12-14)
+
+### Features
+
+- add mirror read leases for eviction safety
+- decouple v2 ref discovery and object fetch
+
 ## 0.3.2 (2026-12-12)
 
 ### Fixes
