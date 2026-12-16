@@ -1,0 +1,9 @@
+# Enforce Conventional Commits (used by the prek hooks and the CI `commits`
+# job). Conventional types are lowercase, so capitalized subjects are
+# disallowed; imperative mood on the subject is checked mechanically.
+allowed_types = ["build", "chore", "ci", "docs", "feat", "fix", "perf", "refactor", "revert", "style", "test"]
+subject_length = 50
+body_line_length = 72
+subject_capitalized = "disallow"
+subject_no_period = true
+imperative = true

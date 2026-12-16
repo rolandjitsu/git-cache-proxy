@@ -65,27 +65,43 @@ jobs:
     # `changes` above (a version bump does not change coverage anyway).
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # barnacle maintains a sticky CI-insights comment on the pull request.
+      pull-requests: write
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
+        id: rust-cache
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov,cargo-nextest
       - name: Test and collect coverage
         # Exclude the thin binary shim (src/main.rs: arg parsing, wiring, serve) from
         # the coverage number - it is not unit-testable and the logic it wires up is
         # covered via the library by the integration tests. Fail if under 80%.
+        env:
+          # The ci nextest profile writes JUnit XML for barnacle.
+          NEXTEST_PROFILE: ci
         run: |
-          cargo llvm-cov --all-features --locked --ignore-filename-regex 'src/main\.rs' --lcov --output-path lcov.info
+          cargo llvm-cov nextest --all-features --locked --ignore-filename-regex 'src/main\.rs' --lcov --output-path lcov.info
           cargo llvm-cov report --ignore-filename-regex 'src/main\.rs' --summary-only --fail-under-lines 80
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
         with:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
+      - name: Comment CI insights on the pull request
+        if: always() && github.event_name == 'pull_request'
+        uses: rusty-crab-labs/barnacle@v0.1.2
+        with:
+          flag: rust
+          junit: target/nextest/ci/junit.xml
+          coverage: lcov.info
+          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
 
   # Scan the dependency tree for security advisories, disallowed licenses, and
   # non-crates.io sources (config in deny.toml).
@@ -171,4 +187,4 @@ jobs:
       # subject_length, neither of which is configurable. Exempt them (keyed on
       # PR author so maintainer re-runs stay stable); the job still runs green.
       - if: github.event.pull_request.user.login != 'dependabot[bot]'
-        uses: crate-ci/committed@v1.1.12
+        uses: rusty-crab-labs/convcommit@v0.1.3
