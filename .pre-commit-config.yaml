@@ -13,22 +13,22 @@ repos:
       - id: typos
         stages: [pre-commit]
 
-  - repo: https://github.com/crate-ci/committed
-    rev: v1.1.11
+  - repo: https://github.com/rusty-crab-labs/convcommit
+    rev: v0.1.3
     hooks:
       # Per-commit: lint the message as it is written.
-      - id: committed
+      - id: convcommit
         stages: [commit-msg]
-      # Pre-push: lint every commit about to be pushed (mirrors CI's range check),
-      # so a subject that slipped past commit-msg (an --amend, a --no-verify) is
-      # caught before it reaches CI. Reuses the same managed committed binary.
-      - id: committed
-        alias: committed-range
-        name: committed (whole push range)
+      # Pre-push: lint every commit about to be pushed (mirrors CI's range
+      # check), so a subject that slipped past commit-msg (an --amend, a
+      # --no-verify) is caught before it reaches CI.
+      - id: convcommit
+        alias: convcommit-range
+        name: convcommit (whole push range)
         stages: [pre-push]
         always_run: true
         pass_filenames: false
-        args: [origin/main..HEAD]
+        args: [--range, origin/main..HEAD]
 
   - repo: local
     hooks:
