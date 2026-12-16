@@ -1,0 +1,4 @@
+# The ci profile writes JUnit XML with per-test timings, consumed by the
+# barnacle step in .github/workflows/ci.yml.
+[profile.ci.junit]
+path = "junit.xml"
