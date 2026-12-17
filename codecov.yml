@@ -1,12 +1,13 @@
 # Codecov status gates. Patch coverage must be at least 90%, and project coverage
-# allows 0.1% tolerance against the base to absorb minor dep or compiler jitter.
+# allows 1% tolerance against the base: rustc versions count instrumented lines
+# differently, and the observed drift on an identical tree is up to ~1%.
 # ci.yml enforces a matching floor via fail-under-lines.
 coverage:
   status:
     project:
       default:
         target: auto
-        threshold: 0.1%
+        threshold: 1%
     patch:
       default:
         target: 90%
