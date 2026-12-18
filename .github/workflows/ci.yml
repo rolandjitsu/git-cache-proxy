@@ -96,7 +96,7 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
       - name: Comment CI insights on the pull request
         if: always() && github.event_name == 'pull_request'
-        uses: rusty-crab-labs/barnacle@v0.1.3
+        uses: rusty-crab-labs/barnacle@v0
         with:
           flag: rust
           junit: target/nextest/ci/junit.xml
@@ -187,4 +187,4 @@ jobs:
       # subject_length, neither of which is configurable. Exempt them (keyed on
       # PR author so maintainer re-runs stay stable); the job still runs green.
       - if: github.event.pull_request.user.login != 'dependabot[bot]'
-        uses: rusty-crab-labs/convcommit@v0.1.3
+        uses: rusty-crab-labs/convcommit@v0
