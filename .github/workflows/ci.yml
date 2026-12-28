@@ -69,6 +69,8 @@ jobs:
       contents: read
       # barnacle maintains a sticky CI-insights comment on the pull request.
       pull-requests: write
+      # barnacle authenticates its upload to the Barnacle API with OIDC.
+      id-token: write
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -94,11 +96,13 @@ jobs:
         with:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
-      - name: Comment CI insights on the pull request
-        if: always() && github.event_name == 'pull_request'
+      # Runs on push too: the API's baselines come from default-branch runs.
+      - name: Audit CI run with barnacle
+        if: always()
         uses: rusty-crab-labs/barnacle@v0
         with:
           flag: rust
+          ingest: true
           junit: target/nextest/ci/junit.xml
           coverage: lcov.info
           cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
