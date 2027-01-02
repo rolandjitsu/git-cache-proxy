@@ -19,7 +19,7 @@ use git_cache_proxy::auth::Auth;
 use git_cache_proxy::config::UpstreamCredential;
 use git_cache_proxy::evict::CacheIndex;
 use git_cache_proxy::git::{GitCache, GitConfig, RefreshConfig};
-use git_cache_proxy::lfs::{Lfs, LfsConfig};
+use git_cache_proxy::lfs::Lfs;
 use git_cache_proxy::metrics::Metrics;
 use git_cache_proxy::repo::resolve;
 use git_cache_proxy::server::{AppState, router};
@@ -149,11 +149,10 @@ async fn upload_pack_decodes_gzip_encoded_request() {
     let state = AppState {
         cache: Arc::new(GitCache::new(cfg, metrics.clone(), None)),
         lfs: Arc::new(Lfs::new(
-            LfsConfig {
-                upstream_base: format!("file://{}", up.path().display()),
-                cache_root: cache.path().to_path_buf(),
-                upstream_auth_header: None,
-            },
+            helpers::test_lfs_config(
+                format!("file://{}", up.path().display()),
+                cache.path().to_path_buf(),
+            ),
             None,
         )),
         upstream_base: format!("file://{}", up.path().display()),
@@ -269,11 +268,10 @@ async fn serves_want_by_sha_for_unadvertised_pull_ref() {
     let state = AppState {
         cache: Arc::new(GitCache::new(cfg, metrics.clone(), None)),
         lfs: Arc::new(Lfs::new(
-            LfsConfig {
-                upstream_base: format!("file://{}", up.path().display()),
-                cache_root: cache.path().to_path_buf(),
-                upstream_auth_header: None,
-            },
+            helpers::test_lfs_config(
+                format!("file://{}", up.path().display()),
+                cache.path().to_path_buf(),
+            ),
             None,
         )),
         upstream_base: format!("file://{}", up.path().display()),
@@ -397,11 +395,10 @@ async fn want_by_sha_fetch_failure_is_recorded_and_degrades_gracefully() {
     let state = AppState {
         cache: Arc::new(GitCache::new(cfg, metrics.clone(), None)),
         lfs: Arc::new(Lfs::new(
-            LfsConfig {
-                upstream_base: format!("file://{}", up.path().display()),
-                cache_root: cache.path().to_path_buf(),
-                upstream_auth_header: None,
-            },
+            helpers::test_lfs_config(
+                format!("file://{}", up.path().display()),
+                cache.path().to_path_buf(),
+            ),
             None,
         )),
         upstream_base: format!("file://{}", up.path().display()),
@@ -524,11 +521,10 @@ async fn want_by_sha_pins_are_capped_per_mirror() {
     let state = AppState {
         cache: Arc::new(GitCache::new(cfg, metrics.clone(), None)),
         lfs: Arc::new(Lfs::new(
-            LfsConfig {
-                upstream_base: format!("file://{}", up.path().display()),
-                cache_root: cache.path().to_path_buf(),
-                upstream_auth_header: None,
-            },
+            helpers::test_lfs_config(
+                format!("file://{}", up.path().display()),
+                cache.path().to_path_buf(),
+            ),
             None,
         )),
         upstream_base: format!("file://{}", up.path().display()),
@@ -886,11 +882,10 @@ async fn clones_through_proxy_serves_all_refs_and_rejects_push() {
     let state = AppState {
         cache: Arc::new(GitCache::new(cfg, metrics.clone(), Some(idx.clone()))),
         lfs: Arc::new(Lfs::new(
-            LfsConfig {
-                upstream_base: format!("file://{}", up.path().display()),
-                cache_root: cache.path().to_path_buf(),
-                upstream_auth_header: None,
-            },
+            helpers::test_lfs_config(
+                format!("file://{}", up.path().display()),
+                cache.path().to_path_buf(),
+            ),
             Some(idx.clone()),
         )),
         upstream_base: format!("file://{}", up.path().display()),
@@ -1663,11 +1658,7 @@ async fn v2_live_ls_refs_and_on_demand_fetch_avoid_full_ref_refresh() {
     let state = AppState {
         cache: cache.clone(),
         lfs: Arc::new(Lfs::new(
-            LfsConfig {
-                upstream_base: http_up.base.clone(),
-                cache_root: cache_root.path().to_path_buf(),
-                upstream_auth_header: None,
-            },
+            helpers::test_lfs_config(http_up.base.clone(), cache_root.path().to_path_buf()),
             None,
         )),
         upstream_base: http_up.base.clone(),
@@ -1945,11 +1936,7 @@ async fn v2_ls_refs_ttl_cache_coalesces_repeated_static_queries() {
     let state = AppState {
         cache: Arc::new(GitCache::new(cfg, metrics.clone(), None)),
         lfs: Arc::new(Lfs::new(
-            LfsConfig {
-                upstream_base: http_up.base.clone(),
-                cache_root: cache_root.path().to_path_buf(),
-                upstream_auth_header: None,
-            },
+            helpers::test_lfs_config(http_up.base.clone(), cache_root.path().to_path_buf()),
             None,
         )),
         upstream_base: http_up.base.clone(),
@@ -2082,11 +2069,7 @@ async fn legacy_and_empty_v2_posts_wait_for_a_held_fetch_lock() {
     let state = AppState {
         cache: cache.clone(),
         lfs: Arc::new(Lfs::new(
-            LfsConfig {
-                upstream_base: upstream_base.clone(),
-                cache_root: cache_root.path().to_path_buf(),
-                upstream_auth_header: None,
-            },
+            helpers::test_lfs_config(upstream_base.clone(), cache_root.path().to_path_buf()),
             None,
         )),
         upstream_base: upstream_base.clone(),
@@ -2197,11 +2180,7 @@ async fn mirror_exclude_refs_skips_pr_refs_in_mirror_while_v2_serves_them_on_dem
     let state = AppState {
         cache: Arc::new(GitCache::new(cfg, metrics.clone(), None)),
         lfs: Arc::new(Lfs::new(
-            LfsConfig {
-                upstream_base: http_up.base.clone(),
-                cache_root: cache_root.path().to_path_buf(),
-                upstream_auth_header: None,
-            },
+            helpers::test_lfs_config(http_up.base.clone(), cache_root.path().to_path_buf()),
             None,
         )),
         upstream_base: http_up.base.clone(),
@@ -2348,11 +2327,10 @@ async fn start_proxy_with_auth(
     let state = AppState {
         cache: Arc::new(GitCache::new(cfg, metrics.clone(), None)),
         lfs: Arc::new(Lfs::new(
-            LfsConfig {
-                upstream_base: format!("file://{}", up.display()),
-                cache_root: cache.path().to_path_buf(),
-                upstream_auth_header: None,
-            },
+            helpers::test_lfs_config(
+                format!("file://{}", up.display()),
+                cache.path().to_path_buf(),
+            ),
             None,
         )),
         upstream_base: format!("file://{}", up.display()),

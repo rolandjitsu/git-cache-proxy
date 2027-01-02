@@ -97,6 +97,28 @@ pub fn validate_upstream_credential(
     Ok(())
 }
 
+/// Reject `--lfs-serve-cached-on-error` when the upstream batch is part of
+/// authorization (`client` credential mode or a per-repo auth provider, since
+/// the object cache is shared across repos).
+pub fn validate_lfs_serve_cached_on_error(
+    enabled: bool,
+    mode: UpstreamCredential,
+    provider: AuthProvider,
+) -> Result<()> {
+    if !enabled {
+        return Ok(());
+    }
+    if mode != UpstreamCredential::Static {
+        bail!("--lfs-serve-cached-on-error requires --upstream-credential static");
+    }
+    if !matches!(provider, AuthProvider::None | AuthProvider::Shared) {
+        bail!(
+            "--lfs-serve-cached-on-error requires --auth-provider none or shared, not {provider}"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "git-cache-proxy",
@@ -213,6 +235,12 @@ pub struct Config {
     /// every request, the safest default.
     #[arg(long, env = "GITCACHEPROXY_AUTH_TTL_SECONDS", default_value_t = 0)]
     pub auth_ttl_seconds: u64,
+
+    /// Respond to an LFS download batch request from cache when the upstream
+    /// batch fails transiently (no response or 5xx) and all objects are cached.
+    /// Requires `--upstream-credential static` and `--auth-provider none` or `shared`.
+    #[arg(long, env = "GITCACHEPROXY_LFS_SERVE_CACHED_ON_ERROR")]
+    pub lfs_serve_cached_on_error: bool,
 
     /// Total seconds per upstream clone, full-ref fetch or SHA backfill,
     /// including all attempts and retry delays. Must be positive.
@@ -482,6 +510,55 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(err.contains("--upstream-auth-header"), "{err}");
+    }
+
+    #[test]
+    fn lfs_serve_cached_on_error_needs_static_mode_and_no_per_repo_auth() {
+        let all = [
+            AuthProvider::None,
+            AuthProvider::Shared,
+            AuthProvider::Github,
+            AuthProvider::Gitlab,
+            AuthProvider::Custom,
+        ];
+        for provider in all {
+            for mode in [UpstreamCredential::Static, UpstreamCredential::Client] {
+                assert!(validate_lfs_serve_cached_on_error(false, mode, provider).is_ok());
+            }
+        }
+        for provider in [AuthProvider::None, AuthProvider::Shared] {
+            assert!(
+                validate_lfs_serve_cached_on_error(true, UpstreamCredential::Static, provider)
+                    .is_ok()
+            );
+        }
+        let err = validate_lfs_serve_cached_on_error(
+            true,
+            UpstreamCredential::Client,
+            AuthProvider::Github,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--upstream-credential static"), "{err}");
+        for provider in [
+            AuthProvider::Github,
+            AuthProvider::Gitlab,
+            AuthProvider::Custom,
+        ] {
+            let err =
+                validate_lfs_serve_cached_on_error(true, UpstreamCredential::Static, provider)
+                    .unwrap_err()
+                    .to_string();
+            assert!(err.contains("--auth-provider"), "{err}");
+        }
+        let cfg = Config::try_parse_from([
+            "git-cache-proxy",
+            "--upstream",
+            "https://example.com",
+            "--lfs-serve-cached-on-error",
+        ])
+        .unwrap();
+        assert!(cfg.lfs_serve_cached_on_error);
     }
 
     #[test]

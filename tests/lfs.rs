@@ -2,8 +2,8 @@
 //! End-to-end git-LFS tests: a mock upstream LFS server (batch API + object storage)
 //! on a live socket, with the proxy driven in-process reaching it over real HTTP.
 //! Verifies batch href rewriting, a cache miss (fetch + sha256 verify + store), a
-//! cache hit served from disk without touching upstream, and rejection of a
-//! corrupted object.
+//! cache hit served from disk without touching upstream, rejection of a
+//! corrupted object, and serving cached batches on a transient upstream failure.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -292,6 +292,158 @@ async fn batch_upstream_failure_returns_bad_gateway() {
     ));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_cached_on_error_serves_a_fully_cached_batch_on_upstream_5xx() {
+    let logs = helpers::Logs::capture();
+    let (addr, batches) = spawn_upstream(Mode::BatchStatus(StatusCode::GATEWAY_TIMEOUT)).await;
+    let cache = tempfile::tempdir().unwrap();
+    let metrics = Arc::new(Metrics::new());
+    let state = proxy_state_with(addr, cache.path(), metrics.clone(), true);
+    let oid = seed(cache.path(), PAYLOAD).await;
+
+    let resp = batch(state.clone(), &[(&oid, PAYLOAD.len())]).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    let obj = &json["objects"][0];
+    assert_eq!(obj["oid"], oid.as_str());
+    assert_eq!(obj["size"], PAYLOAD.len());
+    let href = obj["actions"]["download"]["href"].as_str().unwrap();
+    assert_eq!(
+        href,
+        format!(
+            "http://proxy.test:8080/{REPO}/info/lfs/objects/{oid}?size={}",
+            PAYLOAD.len()
+        )
+    );
+    assert_eq!(batches.load(Ordering::SeqCst), 1);
+
+    let path = href.strip_prefix("http://proxy.test:8080").unwrap();
+    let resp = object_get(state, path, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_bytes(resp).await, PAYLOAD);
+    assert_eq!(
+        batches.load(Ordering::SeqCst),
+        1,
+        "an object GET after a cached batch must not re-batch upstream"
+    );
+
+    let scraped = metrics.gather();
+    assert!(scraped.contains(
+        r#"gitcacheproxy_requests_total{kind="lfs_batch",repo="-",result="cached_on_error"} 1"#
+    ));
+    assert!(scraped.contains(r#"gitcacheproxy_lfs_objects_total{result="hit"} 1"#));
+
+    let log_out = logs.read();
+    assert!(
+        log_out.contains("upstream lfs batch failed; served from cache"),
+        "expected info log when served from cache:\n{log_out}"
+    );
+    assert!(
+        !log_out.contains("WARN"),
+        "served-from-cache batch must not also warn:\n{log_out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_cached_on_error_needs_every_object_cached() {
+    let (addr, _batches) = spawn_upstream(Mode::BatchStatus(StatusCode::BAD_GATEWAY)).await;
+    let cache = tempfile::tempdir().unwrap();
+    let state = proxy_state_with(addr, cache.path(), Arc::new(Metrics::new()), true);
+    let cached = seed(cache.path(), PAYLOAD).await;
+    let resp = batch(state, &[(&cached, PAYLOAD.len()), (&oid_of(b"absent"), 6)]).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_cached_on_error_covers_an_unreachable_upstream() {
+    let cache = tempfile::tempdir().unwrap();
+    let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let state = proxy_state_with(dead, cache.path(), Arc::new(Metrics::new()), true);
+    let oid = seed(cache.path(), PAYLOAD).await;
+    let resp = post_batch(
+        state,
+        serde_json::json!({
+            "operation": "download",
+            "objects": [{ "oid": oid, "size": PAYLOAD.len() }],
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_cached_on_error_with_nothing_cached_still_fails() {
+    let (addr, _batches) = spawn_upstream(Mode::BatchStatus(StatusCode::GATEWAY_TIMEOUT)).await;
+    let cache = tempfile::tempdir().unwrap();
+    let metrics = Arc::new(Metrics::new());
+    let state = proxy_state_with(addr, cache.path(), metrics.clone(), true);
+    let resp = batch(state, &[(&oid_of(PAYLOAD), PAYLOAD.len())]).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert!(metrics.gather().contains(
+        r#"gitcacheproxy_requests_total{kind="lfs_batch",repo="-",result="upstream_error"} 1"#
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_cached_on_error_never_bypasses_an_upstream_4xx() {
+    for status in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let (addr, _batches) = spawn_upstream(Mode::BatchStatus(status)).await;
+        let cache = tempfile::tempdir().unwrap();
+        let state = proxy_state_with(addr, cache.path(), Arc::new(Metrics::new()), true);
+        let oid = seed(cache.path(), PAYLOAD).await;
+        let resp = batch(state, &[(&oid, PAYLOAD.len())]).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "{status}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_cached_on_error_never_bypasses_a_malformed_upstream_2xx() {
+    let (addr, _batches) = spawn_upstream(Mode::BadBatchBody).await;
+    let cache = tempfile::tempdir().unwrap();
+    let state = proxy_state_with(addr, cache.path(), Arc::new(Metrics::new()), true);
+    let oid = seed(cache.path(), PAYLOAD).await;
+    let resp = batch(state, &[(&oid, PAYLOAD.len())]).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_cached_on_error_refuses_a_malformed_or_unsupported_batch() {
+    let (addr, _batches) = spawn_upstream(Mode::BatchStatus(StatusCode::GATEWAY_TIMEOUT)).await;
+    let cache = tempfile::tempdir().unwrap();
+    let state = proxy_state_with(addr, cache.path(), Arc::new(Metrics::new()), true);
+    let oid = seed(cache.path(), PAYLOAD).await;
+    let cached = serde_json::json!({ "oid": oid, "size": PAYLOAD.len() });
+    for body in [
+        serde_json::json!({ "operation": "download", "objects": [cached, { "size": 1 }] }),
+        serde_json::json!({ "operation": "download", "objects": [cached, { "oid": oid }] }),
+        serde_json::json!({ "operation": "download", "objects": [{ "oid": "not-a-sha", "size": 1 }] }),
+        serde_json::json!({ "operation": "download", "transfers": ["custom"], "objects": [cached] }),
+        serde_json::json!({ "operation": "verify", "objects": [cached] }),
+        serde_json::json!({ "objects": [cached] }),
+    ] {
+        let resp = post_batch(state.clone(), body.clone()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "{body}");
+    }
+    let resp = post_raw_batch(state, b"not json".to_vec()).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_cached_on_error_is_off_by_default() {
+    let (addr, _batches) = spawn_upstream(Mode::BatchStatus(StatusCode::GATEWAY_TIMEOUT)).await;
+    let cache = tempfile::tempdir().unwrap();
+    let state = proxy_state(addr, cache.path(), Arc::new(Metrics::new()));
+    let oid = seed(cache.path(), PAYLOAD).await;
+    let resp = batch(state, &[(&oid, PAYLOAD.len())]).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+}
+
 // --- test helpers --------------------------------------------------------
 
 const REPO: &str = "group/repo.git";
@@ -307,6 +459,8 @@ enum Mode {
     Ok,
     Corrupt,
     Missing,
+    BatchStatus(StatusCode),
+    BadBatchBody,
 }
 
 /// Shared state of the mock upstream: how many batch calls it has served (so a test
@@ -338,6 +492,15 @@ async fn upstream_handler(State(up): State<Upstream>, req: Request<Body>) -> Res
 
     if parts.method == Method::POST && path.ends_with("/info/lfs/objects/batch") {
         up.batches.fetch_add(1, Ordering::SeqCst);
+        match up.mode {
+            Mode::BatchStatus(status) => {
+                return (status, "mock: batch failed").into_response();
+            }
+            Mode::BadBatchBody => {
+                return (StatusCode::OK, "not json").into_response();
+            }
+            _ => {}
+        }
         let repo = path
             .trim_start_matches('/')
             .strip_suffix("/info/lfs/objects/batch")
@@ -382,7 +545,9 @@ async fn upstream_handler(State(up): State<Upstream>, req: Request<Body>) -> Res
         return match up.mode {
             Mode::Ok => (StatusCode::OK, PAYLOAD.to_vec()).into_response(),
             Mode::Corrupt => (StatusCode::OK, b"tampered".to_vec()).into_response(),
-            Mode::Missing => (StatusCode::NOT_FOUND, "gone").into_response(),
+            Mode::Missing | Mode::BatchStatus(_) | Mode::BadBatchBody => {
+                (StatusCode::NOT_FOUND, "gone").into_response()
+            }
         };
     }
 
@@ -411,6 +576,15 @@ async fn spawn_upstream(mode: Mode) -> (SocketAddr, Arc<AtomicUsize>) {
 
 /// A proxy `AppState` whose LFS upstream is the mock at `addr`, cached under `cache`.
 fn proxy_state(addr: SocketAddr, cache: &std::path::Path, metrics: Arc<Metrics>) -> AppState {
+    proxy_state_with(addr, cache, metrics, false)
+}
+
+fn proxy_state_with(
+    addr: SocketAddr,
+    cache: &std::path::Path,
+    metrics: Arc<Metrics>,
+    serve_cached_on_error: bool,
+) -> AppState {
     let upstream = format!("http://{addr}");
     let idx = CacheIndex::new(cache.to_path_buf(), u64::MAX, metrics.clone());
     let cfg = GitConfig {
@@ -421,9 +595,8 @@ fn proxy_state(addr: SocketAddr, cache: &std::path::Path, metrics: Arc<Metrics>)
         cache: Arc::new(GitCache::new(cfg, metrics.clone(), Some(idx.clone()))),
         lfs: Arc::new(Lfs::new(
             LfsConfig {
-                upstream_base: upstream.clone(),
-                cache_root: cache.to_path_buf(),
-                upstream_auth_header: None,
+                serve_cached_on_error,
+                ..helpers::test_lfs_config(upstream.clone(), cache.to_path_buf())
             },
             Some(idx),
         )),
@@ -435,6 +608,49 @@ fn proxy_state(addr: SocketAddr, cache: &std::path::Path, metrics: Arc<Metrics>)
         max_concurrent: 8,
         metrics,
     }
+}
+
+async fn seed(cache: &std::path::Path, bytes: &[u8]) -> String {
+    let oid = oid_of(bytes);
+    let path = git_cache_proxy::repo::lfs_object_path(cache, &oid);
+    tokio::fs::create_dir_all(path.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&path, bytes).await.unwrap();
+    oid
+}
+
+async fn batch(state: AppState, objects: &[(&str, usize)]) -> Response {
+    let objects: Vec<_> = objects
+        .iter()
+        .map(|(oid, size)| serde_json::json!({ "oid": oid, "size": size }))
+        .collect();
+    post_batch(
+        state,
+        serde_json::json!({
+            "operation": "download",
+            "transfers": ["basic"],
+            "objects": objects,
+        }),
+    )
+    .await
+}
+
+async fn post_batch(state: AppState, body: serde_json::Value) -> Response {
+    post_raw_batch(state, serde_json::to_vec(&body).unwrap()).await
+}
+
+async fn post_raw_batch(state: AppState, body: Vec<u8>) -> Response {
+    router(state)
+        .oneshot(
+            Request::post(format!("/{REPO}/info/lfs/objects/batch"))
+                .header(header::HOST, "proxy.test:8080")
+                .header(header::CONTENT_TYPE, "application/vnd.git-lfs+json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
 }
 
 fn batch_body(oid: &str, size: usize) -> Vec<u8> {

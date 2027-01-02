@@ -106,6 +106,10 @@ config:
   # Ref patterns to exclude from mirror clones and refreshes, e.g. ["refs/pull/*"].
   # Applies to new clones and future fetches. Empty mirrors all refs (default).
   mirrorExcludeRefs: []
+  # When the upstream LFS batch fails transiently (no response or a 5xx), respond
+  # to a download batch request from cache if every requested object is cached.
+  # Cannot be combined with clientAuth.enabled. Off by default.
+  lfsServeCachedOnError: false
   # Log filter directive, e.g. `info` or `git_cache_proxy=debug,tower=warn`.
   logLevel: info
   # Log output: `text` (human) or `json` (for log shippers).

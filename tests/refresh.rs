@@ -13,7 +13,7 @@ use clap::Parser;
 use git_cache_proxy::auth::Auth;
 use git_cache_proxy::config::{Config, UpstreamCredential};
 use git_cache_proxy::git::{GitCache, GitConfig, RefreshConfig};
-use git_cache_proxy::lfs::{Lfs, LfsConfig};
+use git_cache_proxy::lfs::Lfs;
 use git_cache_proxy::metrics::Metrics;
 use git_cache_proxy::repo::resolve;
 use git_cache_proxy::server::{AppState, router};
@@ -275,11 +275,7 @@ fn app_state(
     AppState {
         cache,
         lfs: Arc::new(Lfs::new(
-            LfsConfig {
-                upstream_base: upstream_base.clone(),
-                cache_root: cache_root.to_path_buf(),
-                upstream_auth_header: None,
-            },
+            helpers::test_lfs_config(upstream_base.clone(), cache_root.to_path_buf()),
             None,
         )),
         upstream_base,

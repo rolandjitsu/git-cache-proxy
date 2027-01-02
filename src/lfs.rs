@@ -11,7 +11,9 @@
 //! Flow:
 //!   POST <repo>/info/lfs/objects/batch
 //!     -> forward to upstream, then rewrite every download href to point back here
-//!        (`<repo>/info/lfs/objects/<oid>`) so the object fetch is cached.
+//!        (`<repo>/info/lfs/objects/<oid>`) so the object fetch is cached. With
+//!        `--lfs-serve-cached-on-error`, a transient upstream failure is served
+//!        locally when every requested object is cached (see `Lfs::cached_batch`).
 //!   GET <repo>/info/lfs/objects/<oid>
 //!     -> serve from the on-disk cache (content-addressed by oid), or on a miss fetch
 //!        it once (re-batch for a fresh authorized URL, download, verify sha256 ==
@@ -19,13 +21,14 @@
 //!        stale and is shared across every repo that references the same oid.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
@@ -57,6 +60,8 @@ pub struct LfsConfig {
     /// Full upstream auth header line (e.g. `Authorization: Basic <b64>`), or `None`
     /// for anonymous.
     pub upstream_auth_header: Option<String>,
+    /// Serve a cached download batch on transient upstream batch failures.
+    pub serve_cached_on_error: bool,
 }
 
 /// The credential git-lfs presents on a rewritten object GET, as a download
@@ -126,6 +131,59 @@ impl Lfs {
         let mut json: Value = serde_json::from_slice(&resp).context("parse lfs batch response")?;
         rewrite_download_hrefs(&mut json, advertise_base, repo, grant);
         serde_json::to_vec(&json).context("serialize lfs batch response")
+    }
+
+    /// Build a download batch response from cache after a transient upstream
+    /// failure, or `None` if disabled, non-transient, unsupported, or any object
+    /// is not cached.
+    pub async fn cached_batch(
+        &self,
+        err: &anyhow::Error,
+        repo: &str,
+        body: &[u8],
+        advertise_base: &str,
+        grant: impl Fn(&str, u64) -> Option<DownloadGrant>,
+    ) -> Option<Vec<u8>> {
+        if !self.cfg.serve_cached_on_error || !is_transient_batch_error(err) {
+            return None;
+        }
+        let req: Value = serde_json::from_slice(body).ok()?;
+        if req.get("operation")?.as_str()? != "download" {
+            return None;
+        }
+        // Omitted transfers defaults to basic per the LFS spec.
+        if let Some(transfers) = req.get("transfers")
+            && !transfers.as_array()?.iter().any(|t| t == "basic")
+        {
+            return None;
+        }
+        let mut oids = Vec::new();
+        let mut objects = Vec::new();
+        for obj in req.get("objects")?.as_array()? {
+            let oid = obj.get("oid")?.as_str()?;
+            let size = obj.get("size")?.as_u64()?;
+            if !repo::valid_lfs_oid(oid)
+                || !self
+                    .cached(&repo::lfs_object_path(&self.cfg.cache_root, oid))
+                    .await
+            {
+                return None;
+            }
+            oids.push(oid);
+            // Without `authenticated`, git-lfs prompts for credentials on the proxy href.
+            objects.push(serde_json::json!({
+                "oid": oid,
+                "size": size,
+                "authenticated": true,
+                "actions": { "download": { "href": "" } },
+            }));
+        }
+        for oid in oids {
+            self.touch(oid);
+        }
+        let mut json = serde_json::json!({ "transfer": "basic", "objects": objects });
+        rewrite_download_hrefs(&mut json, advertise_base, repo, grant);
+        serde_json::to_vec(&json).ok()
     }
 
     /// Ensure the object identified by `oid` is on disk and return its path plus
@@ -235,7 +293,12 @@ impl Lfs {
     /// the upstream credential, and return the response bytes. A per-request `cred`
     /// (the `client` upstream-credential mode) takes precedence over the static
     /// `--upstream-auth-header`; `None` falls back to the static one.
-    async fn post_batch(&self, url: &str, body: &[u8], cred: Option<&str>) -> Result<Vec<u8>> {
+    async fn post_batch(
+        &self,
+        url: &str,
+        body: &[u8],
+        cred: Option<&str>,
+    ) -> Result<Vec<u8>, UpstreamBatchError> {
         let mut req = self
             .client
             .post(url)
@@ -247,13 +310,8 @@ impl Lfs {
         {
             req = req.header(name, value);
         }
-        let resp = req
-            .send()
-            .await
-            .context("send lfs batch")?
-            .error_for_status()
-            .context("lfs batch http status")?;
-        Ok(resp.bytes().await.context("read lfs batch body")?.to_vec())
+        let resp = req.send().await?.error_for_status()?;
+        Ok(resp.bytes().await?.to_vec())
     }
 
     /// Stream an object href to `out`, sending the batch-supplied `headers`. reqwest
@@ -304,11 +362,61 @@ impl Lfs {
     }
 }
 
+/// Upstream LFS batch failure with the URL stripped so userinfo is never logged.
+#[derive(Debug)]
+enum UpstreamBatchError {
+    Status(StatusCode),
+    Transport(String),
+    Request(String),
+}
+
+impl fmt::Display for UpstreamBatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status(code) => write!(f, "upstream batch status: {code}"),
+            Self::Transport(msg) => write!(f, "upstream batch transport error: {msg}"),
+            Self::Request(msg) => write!(f, "upstream batch request error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for UpstreamBatchError {}
+
+impl From<reqwest::Error> for UpstreamBatchError {
+    fn from(err: reqwest::Error) -> Self {
+        let err = err.without_url();
+        match err.status() {
+            Some(status) => Self::Status(status),
+            None if err.is_builder() || err.is_redirect() => Self::Request(err.to_string()),
+            None => Self::Transport(err.to_string()),
+        }
+    }
+}
+
+impl UpstreamBatchError {
+    /// 5xx and transport failures are transient; 4xx (including 429) and request
+    /// errors are not.
+    fn is_transient(&self) -> bool {
+        match self {
+            Self::Status(status) => status.is_server_error(),
+            Self::Transport(_) => true,
+            Self::Request(_) => false,
+        }
+    }
+}
+
+fn is_transient_batch_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|e| e.downcast_ref::<UpstreamBatchError>())
+        .is_some_and(UpstreamBatchError::is_transient)
+}
+
 /// Rewrite each object's `download` href to point back at this proxy so the fetch is
 /// cached, and set the object GET's credential from `grant` (or drop it when the
 /// proxy serves anonymously) - the client authenticates to the proxy, not upstream.
 /// Objects carrying an `error`, or an `upload` action, are left untouched, so a
-/// grant is only ever issued for an object upstream listed for `repo`.
+/// grant is only ever issued for an object upstream listed for `repo`, or, with
+/// `--lfs-serve-cached-on-error` (only under `none`/`shared` auth), one already cached.
 /// Malformed entries are skipped rather than failing the batch.
 fn rewrite_download_hrefs(
     json: &mut Value,
@@ -599,5 +707,57 @@ mod tests {
         );
         let _ = tokio::fs::remove_file(&empty).await;
         let _ = tokio::fs::remove_file(&abc).await;
+    }
+
+    #[tokio::test]
+    async fn upstream_batch_error_classifies_and_strips_urls() {
+        assert!(UpstreamBatchError::Status(StatusCode::GATEWAY_TIMEOUT).is_transient());
+        assert!(!UpstreamBatchError::Status(StatusCode::NOT_FOUND).is_transient());
+        assert!(!UpstreamBatchError::Status(StatusCode::TOO_MANY_REQUESTS).is_transient());
+        assert!(UpstreamBatchError::Transport("reset".into()).is_transient());
+        assert!(!UpstreamBatchError::Request("bad url".into()).is_transient());
+
+        assert!(
+            UpstreamBatchError::Status(StatusCode::BAD_GATEWAY)
+                .to_string()
+                .contains("502")
+        );
+        assert!(
+            UpstreamBatchError::Transport("reset".into())
+                .to_string()
+                .contains("transport error")
+        );
+        assert!(
+            UpstreamBatchError::Request("bad url".into())
+                .to_string()
+                .contains("request error")
+        );
+
+        let wrapped =
+            anyhow::Error::new(UpstreamBatchError::Status(StatusCode::SERVICE_UNAVAILABLE))
+                .context("upstream lfs batch");
+        assert!(is_transient_batch_error(&wrapped));
+        assert!(!is_transient_batch_error(&anyhow::anyhow!("invalid json")));
+
+        let client = reqwest::Client::new();
+        let req_err = client
+            .post("http://user:s3cret@[::1/info/lfs/objects/batch")
+            .send()
+            .await
+            .unwrap_err();
+        let mapped = UpstreamBatchError::from(req_err);
+        assert!(matches!(mapped, UpstreamBatchError::Request(_)));
+        assert!(!mapped.is_transient());
+        assert!(!mapped.to_string().contains("s3cret"), "{mapped}");
+
+        let transport_err = client
+            .post("http://user:s3cret@127.0.0.1:1/info/lfs/objects/batch")
+            .send()
+            .await
+            .unwrap_err();
+        let mapped = UpstreamBatchError::from(transport_err);
+        assert!(matches!(mapped, UpstreamBatchError::Transport(_)));
+        assert!(mapped.is_transient());
+        assert!(!mapped.to_string().contains("s3cret"), "{mapped}");
     }
 }
