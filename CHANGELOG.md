@@ -3,6 +3,12 @@
 All notable changes are documented here. This file is managed by
 [knope](https://knope.tech/) from the Conventional Commits on `main`; do not edit it by
 hand.
+## 0.3.6 (2027-01-02)
+
+### Features
+
+- serve cached batches on upstream error
+
 ## 0.3.5 (2026-12-14)
 
 ### Features
