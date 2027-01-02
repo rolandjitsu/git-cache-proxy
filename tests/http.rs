@@ -13,7 +13,7 @@ use axum::http::{Request, StatusCode, header};
 use git_cache_proxy::auth::Auth;
 use git_cache_proxy::config::UpstreamCredential;
 use git_cache_proxy::git::{GitCache, GitConfig};
-use git_cache_proxy::lfs::{Lfs, LfsConfig};
+use git_cache_proxy::lfs::Lfs;
 use git_cache_proxy::metrics::Metrics;
 use git_cache_proxy::server::{AppState, router};
 use helpers::Logs;
@@ -193,11 +193,10 @@ async fn upstream_failure_returns_bad_gateway_and_records_error() {
         ..helpers::test_git_config()
     };
     let lfs = Arc::new(Lfs::new(
-        LfsConfig {
-            upstream_base: "file:///nonexistent/git-cache-proxy-upstream".into(),
-            cache_root: cache.path().to_path_buf(),
-            upstream_auth_header: None,
-        },
+        helpers::test_lfs_config(
+            "file:///nonexistent/git-cache-proxy-upstream",
+            cache.path().to_path_buf(),
+        ),
         None,
     ));
     let st = AppState {
@@ -252,11 +251,7 @@ async fn upload_pack_upstream_failure_returns_bad_gateway() {
         ..helpers::test_git_config()
     };
     let lfs = Arc::new(Lfs::new(
-        LfsConfig {
-            upstream_base: upstream.into(),
-            cache_root: cache.path().to_path_buf(),
-            upstream_auth_header: None,
-        },
+        helpers::test_lfs_config(upstream, cache.path().to_path_buf()),
         None,
     ));
     let st = AppState {
@@ -295,11 +290,7 @@ async fn upload_pack_local_failure_is_logged_by_the_handler() {
         ..helpers::test_git_config()
     };
     let lfs = Arc::new(Lfs::new(
-        LfsConfig {
-            upstream_base: upstream.into(),
-            cache_root: root.path().to_path_buf(),
-            upstream_auth_header: None,
-        },
+        helpers::test_lfs_config(upstream, root.path().to_path_buf()),
         None,
     ));
     let st = AppState {
@@ -343,11 +334,7 @@ async fn unspawnable_git_is_logged_by_the_handler() {
         ..helpers::test_git_config()
     };
     let lfs = Arc::new(Lfs::new(
-        LfsConfig {
-            upstream_base: upstream.into(),
-            cache_root: cache.path().to_path_buf(),
-            upstream_auth_header: None,
-        },
+        helpers::test_lfs_config(upstream, cache.path().to_path_buf()),
         None,
     ));
     let st = AppState {
@@ -532,11 +519,7 @@ fn state(auth: Arc<Auth>) -> AppState {
         ..helpers::test_git_config()
     };
     let lfs = Arc::new(Lfs::new(
-        LfsConfig {
-            upstream_base: "https://upstream.invalid".into(),
-            cache_root: cache_root.clone(),
-            upstream_auth_header: None,
-        },
+        helpers::test_lfs_config("https://upstream.invalid", cache_root.clone()),
         None,
     ));
     AppState {

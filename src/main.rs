@@ -15,7 +15,8 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 use git_cache_proxy::config::{
-    Config, LogFormat, UpstreamCredential, validate_upstream_credential,
+    Config, LogFormat, UpstreamCredential, validate_lfs_serve_cached_on_error,
+    validate_upstream_credential,
 };
 use git_cache_proxy::{auth, evict, git, lfs, metrics, repo, server};
 
@@ -48,6 +49,11 @@ async fn main() -> Result<()> {
         cfg.upstream_credential,
         cfg.auth_provider,
         upstream_auth_header.is_some(),
+    )?;
+    validate_lfs_serve_cached_on_error(
+        cfg.lfs_serve_cached_on_error,
+        cfg.upstream_credential,
+        cfg.auth_provider,
     )?;
     match cfg.upstream_credential {
         UpstreamCredential::Client => tracing::info!(
@@ -137,6 +143,7 @@ async fn main() -> Result<()> {
             upstream_base: upstream_base.clone(),
             cache_root: cfg.cache_root.clone(),
             upstream_auth_header,
+            serve_cached_on_error: cfg.lfs_serve_cached_on_error,
         },
         index.clone(),
     ));

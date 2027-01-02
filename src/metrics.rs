@@ -43,6 +43,8 @@ pub enum Status {
     UpstreamError,
     Unauthorized,
     Rejected,
+    /// An LFS batch request served from cache after a transient upstream failure.
+    CachedOnError,
 }
 
 /// The `op` label on `upstream_ops_total` / `upstream_duration_seconds`.
@@ -124,6 +126,7 @@ impl Status {
             Self::UpstreamError => "upstream_error",
             Self::Unauthorized => "unauthorized",
             Self::Rejected => "rejected",
+            Self::CachedOnError => "cached_on_error",
         }
     }
 }
@@ -182,8 +185,8 @@ pub struct Metrics {
     pub registry: Registry,
     /// `requests_total{kind, result, repo}` - kind = info_refs | upload_pack |
     /// auth | receive_pack | lfs_batch | lfs_object; result = ok | error |
-    /// upstream_error | unauthorized | rejected; repo = the served repo path when
-    /// result = ok, else `-`.
+    /// upstream_error | unauthorized | rejected | cached_on_error; repo = the
+    /// served repo path when result = ok, else `-`.
     requests: IntCounterVec,
     /// `upstream_ops_total{op, result, repo}` - op = clone | fetch | want_fetch;
     /// result = ok | error; repo = the repo path when result = ok, else `-`.
@@ -577,6 +580,7 @@ mod tests {
         let m = Metrics::new();
         m.record_request(RequestKind::InfoRefs, Status::Ok, "group/foo.git");
         m.record_request(RequestKind::UploadPack, Status::Error, "group/bar.git");
+        m.record_request(RequestKind::LfsBatch, Status::CachedOnError, "-");
         m.record_upstream(UpstreamOp::Fetch, Status::Ok, "group/foo.git");
         m.record_upstream(UpstreamOp::Clone, Status::Error, "group/bar.git");
         m.set_cache_size(2048, 3);
@@ -635,6 +639,9 @@ mod tests {
         ));
         assert!(out.contains(
             r#"gitcacheproxy_requests_total{kind="upload_pack",repo="group/bar.git",result="error"} 1"#
+        ));
+        assert!(out.contains(
+            r#"gitcacheproxy_requests_total{kind="lfs_batch",repo="-",result="cached_on_error"} 1"#
         ));
         assert!(out.contains(r#"op="fetch",repo="group/foo.git",result="ok"#));
         assert!(out.contains(r#"op="clone",repo="group/bar.git",result="error"#));

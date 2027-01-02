@@ -16,7 +16,7 @@ use base64::engine::general_purpose::STANDARD;
 use git_cache_proxy::auth::{Auth, AuthConfig};
 use git_cache_proxy::config::{AuthProvider, RepoForm, UpstreamCredential};
 use git_cache_proxy::git::{GitCache, GitConfig};
-use git_cache_proxy::lfs::{Lfs, LfsConfig};
+use git_cache_proxy::lfs::Lfs;
 use git_cache_proxy::metrics::Metrics;
 use git_cache_proxy::server::{AppState, router};
 use tower::ServiceExt; // for `oneshot`
@@ -345,11 +345,10 @@ fn state(auth: Arc<Auth>) -> AppState {
         ..helpers::test_git_config()
     };
     let lfs = Arc::new(Lfs::new(
-        LfsConfig {
-            upstream_base: "file:///nonexistent/git-cache-proxy-upstream".into(),
-            cache_root: cache_root.clone(),
-            upstream_auth_header: None,
-        },
+        helpers::test_lfs_config(
+            "file:///nonexistent/git-cache-proxy-upstream",
+            cache_root.clone(),
+        ),
         None,
     ));
     AppState {

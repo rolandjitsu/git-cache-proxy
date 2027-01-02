@@ -23,7 +23,7 @@ use base64::engine::general_purpose::STANDARD;
 use git_cache_proxy::auth::{Auth, AuthConfig};
 use git_cache_proxy::config::{AuthProvider, UpstreamCredential};
 use git_cache_proxy::git::{GitCache, GitConfig};
-use git_cache_proxy::lfs::{Lfs, LfsConfig};
+use git_cache_proxy::lfs::Lfs;
 use git_cache_proxy::metrics::Metrics;
 use git_cache_proxy::server::{AppState, router};
 use tokio::io::AsyncWriteExt;
@@ -372,11 +372,7 @@ async fn client_state(base: &str) -> AppState {
     AppState {
         cache: Arc::new(GitCache::new(cfg, metrics.clone(), None)),
         lfs: Arc::new(Lfs::new(
-            LfsConfig {
-                upstream_base: base.to_string(),
-                cache_root: cache_root.clone(),
-                upstream_auth_header: None,
-            },
+            helpers::test_lfs_config(base, cache_root.clone()),
             None,
         )),
         upstream_base: base.to_string(),

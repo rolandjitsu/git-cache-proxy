@@ -7,7 +7,7 @@
 // rest is the sharing, not a real gap.
 #![allow(dead_code)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +21,7 @@ use base64::engine::general_purpose::STANDARD;
 use git_cache_proxy::auth::AuthConfig;
 use git_cache_proxy::config::AuthProvider;
 use git_cache_proxy::git::GitConfig;
+use git_cache_proxy::lfs::LfsConfig;
 use tokio::sync::{Mutex, Notify};
 
 /// The signing key the test replicas share, long enough for HMAC-SHA256.
@@ -168,6 +169,19 @@ pub fn test_git_config() -> GitConfig {
         refresh: None,
         mirror_index: false,
         mirror_exclude_refs: Vec::new(),
+    }
+}
+
+/// An `LfsConfig` for tests; override fields with struct update syntax.
+pub fn test_lfs_config(
+    upstream_base: impl Into<String>,
+    cache_root: impl Into<PathBuf>,
+) -> LfsConfig {
+    LfsConfig {
+        upstream_base: upstream_base.into(),
+        cache_root: cache_root.into(),
+        upstream_auth_header: None,
+        serve_cached_on_error: false,
     }
 }
 

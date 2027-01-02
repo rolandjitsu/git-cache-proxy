@@ -4,6 +4,9 @@
 {{- if or (not (regexMatch "^[0-9]+$" (toString .Values.config.refreshIntervalSeconds))) (and (ne (int64 .Values.config.refreshIntervalSeconds) 0) (lt (int64 .Values.config.refreshIntervalSeconds) 3600)) }}
 {{- fail "config.refreshIntervalSeconds must be 0 or an integer of at least 3600" }}
 {{- end }}
+{{- if and .Values.config.lfsServeCachedOnError .Values.clientAuth.enabled }}
+{{- fail "config.lfsServeCachedOnError and clientAuth.enabled are mutually exclusive" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -92,6 +95,10 @@ spec:
             {{- if .Values.config.mirrorExcludeRefs }}
             - name: GITCACHEPROXY_MIRROR_EXCLUDE_REFS
               value: {{ join "," .Values.config.mirrorExcludeRefs | quote }}
+            {{- end }}
+            {{- if .Values.config.lfsServeCachedOnError }}
+            - name: GITCACHEPROXY_LFS_SERVE_CACHED_ON_ERROR
+              value: "true"
             {{- end }}
             - name: GITCACHEPROXY_LOG
               value: {{ .Values.config.logLevel | quote }}

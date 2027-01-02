@@ -163,7 +163,8 @@ jobs:
             "--set persistence.enabled=false" \
             "--set serviceMonitor.enabled=true" \
             "--set caTrust.enabled=true,caTrust.configMapName=ca" \
-            "--set upstreamAuth.existingSecret=up,serveToken.existingSecret=srv"; do
+            "--set upstreamAuth.existingSecret=up,serveToken.existingSecret=srv" \
+            "--set config.lfsServeCachedOnError=true"; do
             echo "-- helm template chart $args"
             helm template release chart $args \
               | kubeconform -strict -summary -ignore-missing-schemas
